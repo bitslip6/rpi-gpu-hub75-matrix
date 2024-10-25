@@ -15,6 +15,9 @@
 #include "rpihub75.h"
 #include "util.h"
 
+#define STB_IMAGE_IMPLEMENTATION
+#include "stb_image.h"
+
 // Test Shader source code
 const char *test_shader_source =
     "#version 310 es\n"
@@ -35,9 +38,11 @@ const char *shadertoy_header =
     "uniform float iGlobalTime;\n"
     "uniform vec4 iMouse;\n"
     "uniform vec4 iDate;\n"
+    "uniform int iFrame;\n"
     "uniform float iSampleRate;\n"
     "uniform vec3 iChannelResolution[4];\n"
     "uniform float iChannelTime[4];\n"
+    "uniform sampler2D iChannel0;\n"
     "uniform float iTime;\n"
 
     "out vec4 fragColor;\n"
@@ -58,6 +63,51 @@ const char *vertex_shader_source =
     "void main() {\n"
     "    gl_Position = position;\n"
     "}\n";
+
+
+// Load texture from a PNG file using stb_image
+GLuint load_texture(const char* filePath) {
+    GLuint textureID;
+    glGenTextures(1, &textureID);
+    glBindTexture(GL_TEXTURE_2D, textureID);
+
+    // Load the texture data from a PNG file using stb_image
+    int width, height, nrChannels;
+    unsigned char *data = stbi_load(filePath, &width, &height, &nrChannels, 0);
+    if (data) {
+        // Determine the format based on the number of channels in the PNG file
+        GLenum format;
+        if (nrChannels == 1)
+            format = GL_RED;
+        else if (nrChannels == 3)
+            format = GL_RGB;
+        else if (nrChannels == 4)
+            format = GL_RGBA;
+        else {
+            printf("Unsupported number of channels in PNG: %d\n", nrChannels);
+            stbi_image_free(data);
+            return 0;
+        }
+
+        // Upload texture to GPU with mipmaps
+        glTexImage2D(GL_TEXTURE_2D, 0, format, width, height, 0, format, GL_UNSIGNED_BYTE, data);
+        glGenerateMipmap(GL_TEXTURE_2D);  // Generate mipmaps for texture
+
+        // Set texture parameters for wrapping and filtering
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);  // Wrap horizontally
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);  // Wrap vertically
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);  // Minify filter with mipmaps
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);               // Magnification filter
+
+    } else {
+        die("Failed to load texture: %s\n", filePath);
+    }
+    
+    // Free image memory after loading into OpenGL
+    stbi_image_free(data);
+
+    return textureID;
+}
 
 /**
  * @brief helper method for compiling GLSL shaders
@@ -138,9 +188,8 @@ static GLuint create_shadertoy_program(char *file) {
  * 
  * @param arg pointer to the current scene_info object
  */
-__attribute__((noreturn))
 void *render_shader(void *arg) {
-    const scene_info *scene = (scene_info*)arg;
+    scene_info *scene = (scene_info*)arg;
     debug("render shader %s\n", scene->shader_file);
 
     // Open a file descriptor to the DRM device
@@ -184,6 +233,7 @@ void *render_shader(void *arg) {
     eglMakeCurrent(display, egl_surface, egl_surface, context);
 
     // Set up OpenGL ES
+    printf("compiling GLSL shader...\n");
     GLuint program = create_shadertoy_program(scene->shader_file);
     glUseProgram(program);
 
@@ -206,8 +256,8 @@ void *render_shader(void *arg) {
 
 
     // setup the timers for frame delays
-    struct timespec start_time, end_time;
-    uint32_t frame_time_us = 1000000 / scene->fps;
+    // struct timespec start_time, end_time;
+    // uint32_t frame_time_us = 1000000 / scene->fps;
     size_t image_buf_sz = scene->width * (scene->height) * sizeof(uint32_t);
 
     // RGBA format (4 bytes per pixel)
@@ -222,7 +272,10 @@ void *render_shader(void *arg) {
 
     // uniforms point to information we will pass to the GLSL shader
     GLint timeLocation = glGetUniformLocation(program, "iTime");
+    GLint frameLocation = glGetUniformLocation(program, "iFrame");
     GLint resLocation = glGetUniformLocation(program, "iResolution");
+    GLint chan0Location = glGetUniformLocation(program, "iChannel0");
+    
 
 
     // some variables for each frame iteration
@@ -244,15 +297,27 @@ void *render_shader(void *arg) {
         motion_blur[i] /= sum;
     }
 
+    GLuint texture = load_texture("assets/noise_medium.png");
+    if (texture == 0) {
+        die("unable to load texture 'assets/noise_meidum.png'\n");
+    }
 
+
+    //printf("GLSL shader compiled. rendering...\n");
     // loop until do_render is false. most likely never exit...
     while(scene->do_render) {
         frame++;
         time += 1.0f / scene->fps;
-        clock_gettime(CLOCK_MONOTONIC, &start_time);
+        // clock_gettime(CLOCK_MONOTONIC, &start_time);
         glUseProgram(program);
+
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, texture);
+
         glUniform1f(timeLocation, time);
-        glUniform3f(resLocation, scene->width, (scene->width), 0);
+        glUniform1f(frameLocation, frame);
+        glUniform1i(chan0Location, 0);
+        glUniform3f(resLocation, scene->width, (scene->height), 0);
 
         // Render
         glViewport(0, 0, scene->width, scene->height);
@@ -275,28 +340,16 @@ void *render_shader(void *arg) {
 
                 pixelsO[i] = (uint8_t)(accum);
             }
-            scene->pwm_mapper(pixelsO, scene, FALSE);
+            scene->bcm_mapper(scene, pixelsO);
             frame_num = frame % scene->motion_blur_frames;
         }
         // skip motion blur ....
         else {
-            scene->pwm_mapper(pixels, scene, FALSE);
+            scene->bcm_mapper(scene, pixels);
         }
 
-
-        // Get the end time for this frame
-        clock_gettime(CLOCK_MONOTONIC, &end_time);
-
-        // Calculate the time taken for the frame
-        long frame_time = (end_time.tv_sec - start_time.tv_sec) * 1000000L +
-                          (end_time.tv_nsec - start_time.tv_nsec) / 1000L;
-
-        // Sleep for the remainder of the frame time to achieve 120 FPS
-        if (frame_time < frame_time_us) {
-            usleep(frame_time_us - frame_time);
-        }
-
-        calculate_fps(frame_time_us - frame_time);
+        // calculate the current FPS and delay to achieve fram rate
+        calculate_fps(scene->fps);
     }
 
 
@@ -310,5 +363,6 @@ void *render_shader(void *arg) {
 
     free(pixelsA);
     close(fd);
+    return NULL;
 }
 
