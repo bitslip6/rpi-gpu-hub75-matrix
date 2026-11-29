@@ -1,0 +1,42 @@
+--- a/drivers/misc/rp1-pio.c
++++ b/drivers/misc/rp1-pio.c
+@@ -58,6 +58,12 @@
+ 
+ #define RP1_PIO_DMACTRL_DEFAULT	0x80000100
+ 
++/* Experiment only: read-only so live DMA cannot be reconfigured mid-transfer. */
++static int heavy_tx_burst4_sm = -1;
++module_param(heavy_tx_burst4_sm, int, 0444);
++MODULE_PARM_DESC(heavy_tx_burst4_sm,
++	"Cap heavy TX DMA to four words for this SM (0..3); -1 disables");
++
+ #define POLL_INTERVAL_MIN	(100)
+ #define POLL_INTERVAL_MAX	(100 * 1000)
+ #define POLL_INTERVAL_NEXT(ival) \
+@@ -1149,6 +1155,13 @@
+ 	dma_get_slave_caps(dma->chan, &dma_caps);
+ 	if (dma_caps.max_burst > RP1_PIO_FIFO_DEPTH)
+ 		dma_caps.max_burst = RP1_PIO_FIFO_DEPTH;
++	/* Select by actual channel capability, not merely requested DMA type.
++	 * The same effective size feeds config, burst_bytes and DMACTRL below.
++	 * RX, light channels and other SMs retain their original configuration.
++	 */
++	if (dir == RP1_PIO_DIR_TO_SM && (int)sm == heavy_tx_burst4_sm &&
++	    dma_caps.max_burst == RP1_PIO_FIFO_DEPTH)
++		dma_caps.max_burst = 4;
+ 	if (dir == RP1_PIO_DIR_TO_SM)
+ 		config.dst_maxburst = dma_caps.max_burst;
+ 	else
+@@ -1171,6 +1184,12 @@
+ 	if (ret)
+ 		goto err_dma_free;
+ 
++	if (dir == RP1_PIO_DIR_TO_SM && (int)sm == heavy_tx_burst4_sm)
++		dev_info(dev,
++			 "burst4 experiment SM%u: channel=%s requested=%s burst=%u words bytes=%zu DMACTRL=0x%08x\n",
++			 sm, dma_chan_name(dma->chan), chan_name,
++			 config.dst_maxburst, dma->burst_bytes, set_dmactrl_args.ctrl);
++
+ 	if (cyclic) {
+ 		struct dma_buf_info *dbi = &dma->bufs[0];
+ 		struct dma_async_tx_descriptor *desc;

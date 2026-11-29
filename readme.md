@@ -198,9 +198,8 @@ See [Python installation/API/migration](python/README.md) and the
 [validation record and remaining release gates](python/VALIDATION.md).
 `python -m hub75gpu` defaults to offscreen operation; GPIO requires explicit
 activation and verified wiring. Import/construction do not activate pins or tune
-the host. The additive C contract is `include/hub75_runtime.h`; `make example-runtime`
-and `./example --runtime` exercise it with safe offscreen defaults. The existing
-legacy CLI remains available.
+the host. The additive C contract is `include/hub75_runtime.h`; build the native
+runtime example with `make example-runtime`.
 
 ### Native runtime dashboard
 
@@ -208,14 +207,14 @@ Build with `make example-runtime`, then add `-v` / `--verbose` for a live dashbo
 
 ```bash
 # Safe offscreen preview; Ctrl+C stops it.
-./build/release/example_runtime --retained --verbose
+./build/release/example_runtime --offscreen --retained --verbose
 
 # Physical output: only after verifying Pi 5 wiring and CPU affinity setup.
-taskset -c 0-2 ./build/release/example_runtime --gpio --width 192 --height 192 \
+taskset -c 0-2 ./build/release/example_runtime --width 192 --height 192 \
   --file shaders/whisper.glsl --verbose
 ```
 
-The native demo defaults to 60 FPS, CIE, weighted BCM, and unlimited duration
+The native demo defaults to GPIO output, 60 FPS, CIE, weighted BCM, and unlimited duration
 (`--seconds -1` or `--seconds forever`). Use `--seconds N` or `--frames N` to
 limit a run. Omitted chains/ports are inferred from width/height and the final
 panel dimensions (64x64 by default).
@@ -238,6 +237,12 @@ For example, `--file shaders/grafeq.glsl` plays a shader, while
 extensions are rejected with a clear error and exit status 2 before runtime
 startup. The native CLI no longer accepts `--shader` or `--video` (the separate
 Python demo's options are unchanged).
+
+Add `--shader-aa fxaa` to a shader command to smooth jagged edges with a
+native-resolution GPU post-process. It runs before the text overlay and keeps
+shader resolution and readback size unchanged. The default, `--shader-aa off`,
+skips the extra pass. FXAA can soften intentional one-pixel details and does
+not recover detail missed by the original shader render.
 
 Use `--speed N` with `--file` to scale playback time independently of FPS.
 The default is **1** (normal speed); **0.5** is half speed and **2** is double speed. The supported range is **0.001..100** (finite numbers only).

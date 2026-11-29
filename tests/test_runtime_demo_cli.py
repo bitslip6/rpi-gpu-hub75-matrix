@@ -15,11 +15,221 @@ import unittest
 from pathlib import Path
 
 BINARY = Path(__file__).resolve().parents[1] / "build/release/example_runtime"
+OFFSCREEN_CMD = [str(BINARY), "--offscreen"]
 
 
 class RuntimeDemoCLI(unittest.TestCase):
-    def run_demo(self, *args):
-        return subprocess.run([str(BINARY), *args], capture_output=True, text=True, timeout=10)
+    def run_demo(self, *args, input=None):
+        return subprocess.run([*OFFSCREEN_CMD, *args], input=input,
+                              capture_output=True, text=True, timeout=10)
+
+    def render_dump(self, *args, input=None):
+        with tempfile.TemporaryDirectory() as directory:
+            dump = Path(directory) / "frame.rgba"
+            result = self.run_demo("--width", "128", "--height", "64", "--warmup", "0",
+                                   "--frames", "3", "--dump", str(dump), *args, input=input)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            data = dump.read_bytes()
+            self.assertEqual(len(data), 128 * 64 * 4)
+            return data
+
+    def test_shader_aa_rejects_invalid_mode_and_nonshader_input(self):
+        for args in (("--shader-aa",), ("--shader-aa", "msaa"),
+                     ("--shader-aa", "fxaa"), ("--file", "unused.mp4", "--shader-aa", "fxaa")):
+            with self.subTest(args=args):
+                result = self.run_demo(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--shader-aa", result.stderr)
+
+    @unittest.skipUnless(os.environ.get("H75_TEST_GPU") == "1", "set H75_TEST_GPU=1 for EGL tests")
+    def test_shader_fxaa_smooths_diagonal_at_native_resolution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shader = Path(directory) / "diagonal.glsl"
+            shader.write_text("void mainImage(out vec4 c, in vec2 p) {\n"
+                              "    vec2 pixel = p / iResolution.xy * vec2(128, 64);\n"
+                              "    float edge = step(8.0 + 0.37 * pixel.x, pixel.y);\n"
+                              "    c = vec4(vec3(edge), pixel.y < 32.0 ? 0.25 : 0.75);\n"
+                              "}\n")
+            args = ("--file", str(shader))
+            off = self.render_dump(*args, "--shader-aa", "off")
+            self.assertEqual(off, self.render_dump(*args))
+            aa = self.render_dump(*args, "--shader-aa", "fxaa")
+            self.assertEqual(set(off[0::4]), {0, 255})
+            self.assertTrue(any(0 < red < 255 for red in aa[0::4]))
+            # Flat regions and alpha stay unchanged; the top row is still white
+            # after the runtime's normal bottom-up to top-down readback flip.
+            row = 128 * 4
+            self.assertEqual(aa[:row], bytes([255, 255, 255, 191]) * 128)
+            self.assertEqual(aa[-row:], bytes([0, 0, 0, 64]) * 128)
+            self.assertEqual(aa[3::4], off[3::4])
+
+    def test_text_demo_and_configurable_message(self):
+        demo = self.render_dump("--text", "assets/roboto", "--text-speed", "0")
+        custom = self.render_dump("--text-message", "Hello", "--text-speed", "0")
+        self.assertTrue(any(demo[i] for i in range(len(demo)) if i % 4 != 3))
+        self.assertNotEqual(demo, custom)
+        # Standalone text retains the old black-background behavior.
+        self.assertEqual(custom[-4:], bytes([0, 0, 0, 255]))
+
+    def test_legacy_text_aliases_match_long_options(self):
+        long = self.render_dump("--font", "assets/roboto", "--text-message", "Hello",
+                                "--text-size", "24", "--text-y", "8", "--text-speed", "0",
+                                "--text-style", ":1.2:80ff80:004080:0.1",
+                                "--text-sine", "2:4:0")
+        short = self.render_dump("-e", "Hello", "-E", "24", "-k", "8", "-R", "0",
+                                 "-F", "roboto:1.2:80ff80:004080:0.1", "-W", "2:4:0")
+        self.assertEqual(long, short)
+        individual = self.render_dump("--text-message", "Hello", "--text-size", "24",
+                                      "--text-position", "2:8", "--text-speed", "0",
+                                      "--text-color", "#80ff80ff", "--text-weight", "1.2",
+                                      "--text-outline-color", "004080",
+                                      "--text-outline-width", "0.1", "--text-sine", "2:4:0")
+        self.assertEqual(long, individual)
+
+    def test_text_composited_after_cpu_backgrounds(self):
+        for background in (("--upload",), ("--lines", "12"),
+                           ("--lines", "12", "--retained"), ("--scene",)):
+            with self.subTest(background=background):
+                plain = self.render_dump(*background)
+                text = self.render_dump(*background, "-e", "Hello", "-R", "0",
+                                        "--text-color", "00ff00", "--text-outline-width", "0")
+                changed = sum(plain[i:i+4] != text[i:i+4] for i in range(0, len(plain), 4))
+                self.assertGreater(changed, 20)
+                self.assertLess(changed, 128 * 64 // 2)
+                self.assertEqual(plain[-4:], text[-4:])
+                transparent = self.render_dump(*background, "-e", "Hello", "-R", "0",
+                                               "--text-color", "00ff0000",
+                                               "--text-outline-width", "0")
+                self.assertEqual(plain, transparent)
+
+    def test_retained_and_manual_text_match(self):
+        options = ("-e", "Hello", "-R", "0", "--text-direction", "0:0",
+                   "--text-no-wrap", "--text-tracking", "1.5", "-W", "2:3:0")
+        self.assertEqual(self.render_dump(*options), self.render_dump(*options, "--retained"))
+        plain = self.render_dump("-e", "Hello", "-R", "0")
+        for effect in (("--text-position", "20:20"), ("--text-tracking", "2"),
+                       ("--text-sine", "2:5:0")):
+            self.assertNotEqual(plain, self.render_dump("-e", "Hello", "-R", "0", *effect))
+
+    def test_text_opacity_motion_and_wrapping(self):
+        options = ("-e", "Hi", "--text-outline-width", "0")
+        opaque = self.render_dump(*options, "-R", "0", "--text-color", "00ff00")
+        translucent = self.render_dump(*options, "-R", "0", "--text-color", "00ff0080")
+        self.assertGreater(max(opaque[1::4]), 200)
+        self.assertGreater(max(translucent[1::4]), 80)
+        self.assertLessEqual(max(translucent[1::4]), 128)
+        # At frame 3, rightward motion has moved the text completely offscreen.
+        motion = (*options, "--text-position", "110:2", "--text-direction", "1:0", "-R", "6000")
+        unwrapped = self.render_dump(*motion, "--text-no-wrap")
+        self.assertFalse(any(unwrapped[1::4]))
+        self.assertTrue(any(self.render_dump(*motion)[1::4]))
+
+    def test_text_overlay_preserves_video_background(self):
+        with tempfile.TemporaryDirectory() as directory:
+            video = Path(directory) / "clip.mp4"
+            frame = b"FRAME\n" + bytes([81]) * 256 + bytes([90]) * 64 + bytes([240]) * 64
+            video.write_bytes(b"YUV4MPEG2 W16 H16 F30:1 Ip A1:1 C420jpeg\n" + frame * 6)
+            plain = self.render_dump("--file", str(video))
+            text = self.render_dump("--file", str(video), "-e", "Hello", "-R", "0",
+                                    "--text-outline-width", "0", "--text-color", "00ff00")
+            changed = sum(plain[i:i+4] != text[i:i+4] for i in range(0, len(plain), 4))
+            self.assertGreater(changed, 20)
+            self.assertLess(changed, 128 * 64 // 2)
+            # Bottom center is video content, not letterboxing. CLEAR in the
+            # overlay list would turn this red pixel black.
+            offset = (60 * 128 + 64) * 4
+            self.assertGreater(plain[offset], 200)
+            self.assertEqual(plain[offset:offset+4], text[offset:offset+4])
+
+    @unittest.skipUnless(os.environ.get("H75_TEST_GPU") == "1", "set H75_TEST_GPU=1 for EGL tests")
+    def test_text_overlay_preserves_shader_background(self):
+        with tempfile.TemporaryDirectory() as directory:
+            shader = Path(directory) / "solid.glsl"
+            shader.write_text("void mainImage(out vec4 c, in vec2 p) { c=vec4(1,0,0,1); }\n")
+            args = ("--file", str(shader), "-e", "Hello", "-R", "0",
+                    "--text-color", "00ff00", "--text-outline-width", "0")
+            data = self.render_dump(*args)
+            self.assertEqual(data[-4:], bytes([255, 0, 0, 255]))
+            self.assertTrue(any(data[i+1] > 100 for i in range(0, len(data), 4)))
+            self.assertEqual(data, self.render_dump(*args, "--shader-aa", "fxaa"))
+
+    def test_invalid_text_options(self):
+        invalid = {
+            "--text-size": ("0", "-1", "257", "nan", "inf", "bad"),
+            "--text-position": ("2", "2:3:4", "nan:0", "0:inf"),
+            "--text-direction": ("2:0", "0", "nan:0"),
+            "--text-speed": ("nan", "inf", "-inf", "1e100", "bad"),
+            "--text-weight": ("0", "5"),
+            "--text-color": ("fff", "gg0000", "123456789", "123456\n"),
+            "--text-outline-color": ("bad",),
+            "--text-outline-width": ("-1", "1.1"),
+            "--text-tracking": ("257",),
+            "--text-sine": ("2:3", "nan:2:1", "101:2:1", "2:4097:1", "2:3:inf"),
+            "--text-style": (":::::extra", ":0", "::bad", "::::2"),
+            "--font": ("",),
+        }
+        for option, values in invalid.items():
+            for value in values:
+                with self.subTest(option=option, value=value):
+                    result = self.run_demo(option, value)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn(option, result.stderr)
+                    self.assertEqual(result.stdout, "")
+        for option in (*invalid, "--text", "--text-message", "-e", "-E", "-k", "-R", "-F", "-W"):
+            result = self.run_demo(option)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(f"missing value for {option}", result.stderr)
+
+    def test_stdin_text_records_and_eof(self):
+        expected = self.render_dump("-e", "Hello ", "-R", "0")
+        for mode in ((), ("--retained",)):
+            data = self.render_dump("-e", "-", "-R", "0", *mode, input="Ignored\n\nHello\n")
+            self.assertEqual(data, expected)
+            self.assertEqual(self.render_dump("-e", "-", "-R", "0", *mode, input="Hello "), expected)
+
+    def test_stdin_rejects_overlong_or_binary_records(self):
+        for data in ("x" * 65536, "hello\0world"):
+            result = self.run_demo("-e", "-", "--retained", "--frames", "40",
+                                   "--warmup", "0", input=data)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("stdin text record", result.stderr)
+
+    def test_missing_text_font_reports_runtime_error(self):
+        result = self.run_demo("--font", "/nonexistent/hub75-font", "--frames", "1")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("cannot load SDF font", result.stderr)
+
+    def test_stdin_partial_record_does_not_block_shutdown(self):
+        process = subprocess.Popen([*OFFSCREEN_CMD, "-e", "-", "--retained"],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        try:
+            process.stdin.write("partial record")
+            process.stdin.flush()
+            time.sleep(.3)
+            process.send_signal(signal.SIGINT)
+            stdout, stderr = process.communicate(timeout=3)
+            self.assertEqual(process.returncode, 0, stderr)
+            json.loads(stdout)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+    def test_gpio_is_default_and_offscreen_is_opt_in(self):
+        # A one-slot queue is valid offscreen but is rejected by weighted GPIO
+        # config validation before the runtime can touch hardware.
+        args = ["--output-mode", "weighted-bcm", "--queue-depth", "1",
+                "--frames", "1", "--warmup", "0"]
+        for mode in ([], ["--gpio"]):
+            with self.subTest(mode=mode):
+                result = subprocess.run([str(BINARY), *mode, *args], capture_output=True,
+                                        text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("physical weighted output requires queue depth >=2", result.stderr)
+        result = self.run_demo(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["frames"], 1)
 
     def test_frame_limit_and_inferred_topology(self):
         result = self.run_demo("--width", "192", "--height", "192",
@@ -54,7 +264,7 @@ class RuntimeDemoCLI(unittest.TestCase):
     def test_forever_until_signal(self):
         for args in ([], ["--seconds", "-1"], ["--seconds", "forever"]):
             with self.subTest(args=args):
-                process = subprocess.Popen([str(BINARY), *args], stdout=subprocess.PIPE,
+                process = subprocess.Popen([*OFFSCREEN_CMD, *args], stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, text=True)
                 try:
                     time.sleep(0.3)
@@ -153,7 +363,8 @@ class RuntimeDemoCLI(unittest.TestCase):
         self.assertIn("--file PATH", result.stdout)
         self.assertIn("case-insensitive", result.stdout)
         self.assertIn("--loop", result.stdout)
-        self.assertNotIn("--shader", result.stdout)
+        self.assertIn("--shader-aa off|fxaa", result.stdout)
+        self.assertNotRegex(result.stdout, r"--shader(?:\s|$)")
         self.assertNotIn("--video", result.stdout)
 
     def test_file_requires_path(self):
@@ -313,7 +524,7 @@ class RuntimeDemoCLI(unittest.TestCase):
     def check_terminal(self, width, height, no_color=False, truecolor=False):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
-        process = subprocess.Popen([str(BINARY), "-v", "--retained"],
+        process = subprocess.Popen([*OFFSCREEN_CMD, "-v", "--retained"],
                                    stdout=subprocess.PIPE, stderr=slave, text=True,
                                    env={**os.environ, "TERM": "xterm-256color",
                                         "NO_COLOR": "1" if no_color else "",
