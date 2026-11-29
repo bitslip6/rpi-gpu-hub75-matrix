@@ -996,8 +996,10 @@ void sdf_text_render(sdf_text_t *t, uint8_t *dst, int w, int h, int row_stride,
         const float sample = sdf_sample_gray8_bilinear(g, fx, fy);
 
         Normal a = sdf_coverage_smooth(sample,  W, t->softness);
-        Normal a2 = sdf_outline_slab(sample, I, O, t->effects.outline_smooth);
-        Normal a3 = sdf_glow_smooth(sample, I, t->effects.glow_radius);
+        Normal a2 = t->effects.outline_width > 0.0f
+                        ? sdf_outline_slab(sample, I, O, t->effects.outline_smooth) : 0.0f;
+        Normal a3 = t->effects.glow_radius > 0.0f
+                        ? sdf_glow_smooth(sample, I, t->effects.glow_radius) : 0.0f;
 	    Normal g = step_difference(a3, MAX(a, a2));
 
         fill.a = (uint8_t)(t->color.a * a);
