@@ -120,6 +120,10 @@ void h75_runtime_stats(h75_runtime *r, h75_stats *out);
 h75_status h75_runtime_play(h75_runtime *r, h75_resource *list, h75_error *e);
 h75_status h75_runtime_play_file(h75_runtime *r, const char *path, bool video, bool loop,
                                  float time_scale, h75_resource *overlay, h75_error *e);
+/* Like shader playback via play_file, with optional native-resolution GPU FXAA
+ * applied to the background before compositing the overlay. */
+h75_status h75_runtime_play_shader(h75_runtime *r, const char *path, float time_scale,
+                                   bool fxaa, h75_resource *overlay, h75_error *e);
 h75_status h75_runtime_content_ready(h75_runtime *r, int timeout_ms, h75_error *e);
 h75_status h75_runtime_pause(h75_runtime *r, bool paused, h75_error *e);
 h75_status h75_runtime_stop_content(h75_runtime *r, int timeout_ms, h75_error *e);

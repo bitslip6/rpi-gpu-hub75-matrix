@@ -4,6 +4,7 @@
  * Offscreen by default; never use --gpio before verifying wiring/topology. */
 #include "hub75_runtime.h"
 #include "runtime_dashboard_metrics.h"
+#include "runtime_text.h"
 #include <errno.h>
 #include <inttypes.h>
 #include <signal.h>
@@ -333,17 +334,22 @@ static int runtime_demo_file_type(const char *path, bool *video) {
 static int hub75_runtime_demo(int argc, char **argv) {
     h75_config c;
     h75_config_default(&c);
-    c.offscreen = true;
+    c.offscreen = false;
     c.color_curve = H75_COLOR_CIE;
     c.output_mode = H75_OUTPUT_WEIGHTED_BCM;
     unsigned frames = 0, lines = 512, warmup = 50;
     int64_t seconds = -1;
     float speed = 1.f;
-    bool ports_set = false, chains_set = false, verbose = false, speed_set = false;
-    const char *dump = NULL, *media = NULL, *font = NULL;
+    bool ports_set = false, chains_set = false, verbose = false, speed_set = false,
+         lines_set = false;
+    const char *dump = NULL, *media = NULL;
+    runtime_text_options text_options = runtime_text_defaults();
     bool video = false, loop = false, retained = false, upload = false, scene = false,
-         shadows = false;
+         shadows = false, shader_fxaa = false, shader_aa_set = false;
     for (int i = 1; i < argc; i++) {
+        int text_arg = runtime_text_argument(&text_options, argc, argv, &i);
+        if (text_arg < 0) return 2;
+        if (text_arg) continue;
         if (!strcmp(argv[i], "--verbose") || !strcmp(argv[i], "-v")) {
             verbose = true;
             continue;
@@ -394,14 +400,8 @@ static int hub75_runtime_demo(int argc, char **argv) {
             dump = argv[i];
             continue;
         }
-        if (!strcmp(argv[i], "--text")) {
-            if (++i >= argc)
-                return runtime_demo_argument_error("--text", NULL);
-            font = argv[i];
-            continue;
-        }
         if (!strcmp(argv[i], "--help")) {
-            puts("--offscreen (default) | --gpio (mandatory CPU3 scanner; launch taskset -c 0-2)\n"
+            puts("--gpio (default; mandatory CPU3 scanner; launch taskset -c 0-2) | --offscreen (no GPIO)\n"
                  "--width N --height N --ports N --chains N (omitted topology inferred from panel size)\n"
                  "--panel-width N --panel-height N --fps N --bit-depth N --queue-depth N\n"
                  "--brightness N (0..254; default 200; 0=off, 254=maximum)\n"
@@ -413,9 +413,27 @@ static int hub75_runtime_demo(int argc, char **argv) {
                  "--color-curve cie|gamma (default cie) --gamma N (weighted GPIO requires Pi 5 RIO)\n"
                  "--seconds N|-1|forever (default forever) --frames N --warmup N --lines N --dump rgba.bin\n"
                  "-v, --verbose (live runtime dashboard on stderr, updates every 500 ms)\n"
-                 "--upload | --scene [--shadows] | --text font-directory | --retained\n"
+                 "--upload | --scene [--shadows] | --retained\n"
+                 "Text is composited AFTER the background (CPU, scene, upload, shader or video):\n"
+                 "  --text DIR | --font DIR (default assets/roboto; metrics.csv + glyph PNGs)\n"
+                 "  --text-message TEXT, -e TEXT (default NATIVE HUB75; '-' reads stdin)\n"
+                 "  --text-size N, -E N (0 < N <= 256 pixels; default 16)\n"
+                 "  --text-position X:Y (default 2:2) | --text-y N, -k N\n"
+                 "  --text-direction X:Y (components -1..1; default -1:0)\n"
+                 "  --text-speed N, -R N (pixels/sec; default 20; 0=static)\n"
+                 "  --text-color RRGGBB[AA] (default FFFFFFFF; optional # prefix)\n"
+                 "  --text-weight N (0 < N <= 4; default 1) --text-tracking N (-256..256)\n"
+                 "  --text-outline-color RRGGBB[AA] --text-outline-width N (0..1; default 0.1)\n"
+                 "  --text-style font:weight:color:outline_color:outline_width, -F (empty fields keep defaults)\n"
+                 "    A bare font name in -F resolves under assets/; --font/--text take a directory.\n"
+                 "  --text-sine frequency:amplitude:offset_speed, -W (default off)\n"
+                 "  --text-no-wrap (default wrapping); any text option enables text.\n"
+                 "  Without a background selector, text uses black; --lines N adds CPU lines.\n"
+                 "  Stdin: blank-line-delimited records, newlines flattened, EOF commits last record;\n"
+                 "    new records replace the message (max 65535 bytes), never block rendering.\n"
+                 "  Media --speed scales text animation too; --loop restarts its clock.\n"
                  "--file PATH [--loop] (GPU build only; type selected by extension, case-insensitive)\n"
-                 "  Shader: .glsl .frag .fs\n"
+                 "  Shader: .glsl .frag .fs; --shader-aa off|fxaa (default off)\n"
                  "  Video: .mp4 .m4v .mkv .webm .mov .avi .mpg .mpeg .ts\n"
                  "  --loop repeats video playback");
             return 0;
@@ -423,6 +441,13 @@ static int hub75_runtime_demo(int argc, char **argv) {
         const char *option = argv[i];
         if (++i >= argc)
             return runtime_demo_argument_error(option, NULL);
+        if (!strcmp(option, "--shader-aa")) {
+            if (!strcmp(argv[i], "off")) shader_fxaa = false;
+            else if (!strcmp(argv[i], "fxaa")) shader_fxaa = true;
+            else return runtime_demo_argument_error(option, argv[i]);
+            shader_aa_set = true;
+            continue;
+        }
         if (!strcmp(option, "--output-mode")) {
             if (!strcmp(argv[i], "equal-slot")) c.output_mode = H75_OUTPUT_EQUAL_SLOT;
             else if (!strcmp(argv[i], "weighted-bcm") || !strcmp(argv[i], "bcm"))
@@ -518,8 +543,10 @@ static int hub75_runtime_demo(int argc, char **argv) {
         }
         else if (!strcmp(option, "--warmup"))
             warmup = (unsigned)value;
-        else if (!strcmp(option, "--lines"))
+        else if (!strcmp(option, "--lines")) {
             lines = (unsigned)value;
+            lines_set = true;
+        }
         else {
             fprintf(stderr, "runtime: unknown option '%s'; use --help\n", option);
             return 2;
@@ -532,6 +559,10 @@ static int hub75_runtime_demo(int argc, char **argv) {
     }
     if (speed_set && !media) {
         fprintf(stderr, "runtime: --speed requires --file\n");
+        return 2;
+    }
+    if (shader_aa_set && (!media || video)) {
+        fprintf(stderr, "runtime: --shader-aa requires --file with a GLSL shader\n");
         return 2;
     }
     if (upload && (retained || media)) {
@@ -547,13 +578,15 @@ static int hub75_runtime_demo(int argc, char **argv) {
     if (!ports_set) c.ports = c.height / c.panel_height;
     h75_error e = {0};
     h75_runtime *r = NULL;
-    h75_resource *list = NULL, *owned[5] = {0};
+    h75_resource *list = NULL, *overlay = NULL, *font_resource = NULL,
+                 *text_resource = NULL, *owned[5] = {0};
+    runtime_text_input text_input = {.line_empty = true};
     uint8_t *pixels = NULL;
     uint64_t *samples = NULL;
     unsigned measured = 0;
     runtime_demo_dashboard dashboard = {0};
-    const char *source = media ? media : font ? font : scene ? "CPU scene" :
-                         upload ? "RGBA upload" : "CPU drawlist";
+    const char *source = media ? media : scene ? "CPU scene" : upload ? "RGBA upload" :
+                         text_options.enabled && !lines_set ? text_options.font : "CPU drawlist";
     h75_status s = h75_runtime_create(&c, &r, &e);
     if (s)
         goto done;
@@ -598,28 +631,6 @@ static int hub75_runtime_demo(int argc, char **argv) {
         s = h75_drawlist_append(list, &cmd, &e);
         if (s)
             goto done;
-    } else if (font) {
-        owned[0] = h75_font_load(font, 16, &e);
-        if (!owned[0]) {
-            s = e.code;
-            goto done;
-        }
-        owned[1] = h75_text_new(owned[0], "NATIVE HUB75", &e);
-        if (!owned[1]) {
-            s = e.code;
-            goto done;
-        }
-        float position[] = {2, 2}, speed = 20;
-        s = h75_resource_set(owned[1], "position", position, 2, &e);
-        if (s)
-            goto done;
-        s = h75_resource_set(owned[1], "speed", &speed, 1, &e);
-        if (s)
-            goto done;
-        cmd = (h75_command){.op = H75_RENDER_TEXT, .a = owned[1]};
-        s = h75_drawlist_append(list, &cmd, &e);
-        if (s)
-            goto done;
     } else if (upload) {
         size_t bytes = (size_t)c.width * c.height * 4;
         pixels = malloc(bytes);
@@ -633,7 +644,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
             pixels[4 * i + 2] = (uint8_t)(i * 47);
             pixels[4 * i + 3] = 255;
         }
-    } else
+    } else if (!media && (!text_options.enabled || lines_set))
         for (unsigned i = 0; i < lines; i++) {
             cmd = (h75_command){
                 .op = H75_LINE,
@@ -644,6 +655,34 @@ static int hub75_runtime_demo(int argc, char **argv) {
             if (s)
                 goto done;
         }
+    if (text_options.enabled) {
+        font_resource = h75_font_load(text_options.font, text_options.size, &e);
+        if (!font_resource) {
+            s = e.code;
+            goto done;
+        }
+        text_resource = h75_text_new(font_resource, text_options.message, &e);
+        if (!text_resource) {
+            s = e.code;
+            goto done;
+        }
+        s = runtime_text_configure(text_resource, &text_options, &e);
+        if (s) goto done;
+        overlay = h75_resource_new(H75_DRAWLIST, &e);
+        if (!overlay) {
+            s = e.code;
+            goto done;
+        }
+        /* No CLEAR here: this list must preserve the already rendered frame. */
+        cmd = (h75_command){.op = H75_RENDER_TEXT, .a = text_resource};
+        s = h75_drawlist_append(overlay, &cmd, &e);
+        if (s) goto done;
+        /* Retained CPU playback executes one list: append text after its background. */
+        if (retained && !media) {
+            s = h75_drawlist_append(list, &cmd, &e);
+            if (s) goto done;
+        }
+    }
     /* Bound latency storage even during an indefinite run. */
     unsigned sample_capacity = frames ? frames : 65536;
     samples = calloc(sample_capacity, sizeof(*samples));
@@ -662,8 +701,12 @@ static int hub75_runtime_demo(int argc, char **argv) {
     h75_stats before = {0}, after = {0};
     runtime_demo_dashboard_begin(&dashboard, verbose, r);
     if (media || retained) {
-        s = media ? h75_runtime_play_file(r, media, video, loop, speed, NULL, &e)
-                  : h75_runtime_play(r, list, &e);
+        if (shader_fxaa)
+            s = h75_runtime_play_shader(r, media, speed, true, overlay, &e);
+        else if (media)
+            s = h75_runtime_play_file(r, media, video, loop, speed, overlay, &e);
+        else
+            s = h75_runtime_play(r, list, &e);
         if (!s)
             s = h75_runtime_content_ready(r, 10000, &e);
         bool warmed = warmup == 0;
@@ -673,6 +716,10 @@ static int hub75_runtime_demo(int argc, char **argv) {
             cpu_start = runtime_demo_cpu_ns();
         }
         while (!s && !runtime_demo_stop && runtime_demo_ns() < deadline) {
+            if (text_options.stdin_text) {
+                s = runtime_text_poll(&text_input, text_resource, &e);
+                if (s) break;
+            }
             runtime_demo_dashboard_update(&dashboard, r, &c, source, speed, false);
             h75_stats stats;
             h75_runtime_stats(r, &stats);
@@ -692,6 +739,10 @@ static int hub75_runtime_demo(int argc, char **argv) {
     } else
         for (uint64_t i = 0; (!frames || i < (uint64_t)frames + warmup) &&
                              !runtime_demo_stop && runtime_demo_ns() < deadline; i++) {
+            if (text_options.stdin_text) {
+                s = runtime_text_poll(&text_input, text_resource, &e);
+                if (s) break;
+            }
             runtime_demo_dashboard_update(&dashboard, r, &c, source, speed, false);
             if (i == warmup) {
                 s = h75_runtime_flush(r, 5000, &e);
@@ -708,6 +759,8 @@ static int hub75_runtime_demo(int argc, char **argv) {
             s = upload ? h75_frame_upload(r, pixels, (size_t)c.width * c.height * 4, c.width * 4, 4,
                                           &e)
                        : h75_frame_draw(r, list, (float)i / (float)c.fps, &e);
+            if (!s && overlay)
+                s = h75_frame_draw(r, overlay, (float)i / (float)c.fps, &e);
             if (s) {
                 h75_frame_cancel(r, NULL);
                 break;
@@ -775,6 +828,9 @@ done:
     free(samples);
     free(pixels);
     h75_resource_release(list);
+    h75_resource_release(overlay);
+    h75_resource_release(text_resource);
+    h75_resource_release(font_resource);
     for (unsigned i = 0; i < 5; i++)
         h75_resource_release(owned[i]);
     h75_runtime_destroy(r);
