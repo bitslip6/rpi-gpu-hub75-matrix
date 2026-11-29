@@ -190,12 +190,12 @@ example-fast:
 
 ifeq ($(USE_SYSTEM_LIBS),1)
 SYSTEM_LIBDIR ?= $(LIBDIR)
-example: example.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h
+example: example.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h
 	@echo "[CC ] $@ (system libs)"
 	$(Q)$(CC) $(CFLAGS) -Wl,-rpath,$(SYSTEM_LIBDIR) -o $@ $< \
 		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
 else
-example: example.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h $(LIB_GPU)
+example: example.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h $(LIB_GPU)
 	@echo "[CC ] $@ (local libs)"
 	$(Q)$(CC) $(CFLAGS) -L. -Wl,-rpath,'$$ORIGIN' -o $@ $< \
 		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
@@ -315,7 +315,7 @@ $(BUILDDIR)/test_runtime_dashboard: tests/unit/test_runtime_dashboard.c examples
 test-runtime-dashboard: $(BUILDDIR)/test_runtime_dashboard
 	$(Q)./$<
 
-$(BUILDDIR)/example_runtime: examples/runtime.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h $(LIB_GPU) Makefile
+$(BUILDDIR)/example_runtime: examples/runtime.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h $(LIB_GPU) Makefile
 	$(Q)$(CC) $(CFLAGS) -Iexamples -L$(dir $(LIB_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -o $@ $< \
 		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
 
