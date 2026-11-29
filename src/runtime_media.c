@@ -32,6 +32,8 @@ struct h75_media {
     EGLContext context;
     EGLSurface surface;
     GLuint program, texture, fbo, vbo, channels[4];
+    GLuint fxaa_program, fxaa_fbo, fxaa_color;
+    GLint time_loc, global_time_loc, delta_loc, frame_loc;
     uint8_t *pixels;
     AVFormatContext *format;
     AVCodecContext *codec;
@@ -101,7 +103,104 @@ static GLuint compile(const char *src, GLenum type, h75_error *e) {
     }
     return shader;
 }
-static h75_status shader_open(h75_media *m, const char *path, h75_error *e) {
+static GLuint link_program(GLuint vs, GLuint fs, h75_error *e) {
+    GLuint program = glCreateProgram();
+    glAttachShader(program, vs);
+    glAttachShader(program, fs);
+    glLinkProgram(program);
+    GLint ok = 0;
+    glGetProgramiv(program, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[440];
+        glGetProgramInfoLog(program, sizeof(log), NULL, log);
+        h75_fail(e, H75_INVALID, "shader linking: %s", log);
+        glDeleteProgram(program);
+        return 0;
+    }
+    return program;
+}
+
+/* Compact FXAA: estimate the edge direction from diagonal luma, then choose
+ * between two directional blends based on the local luma range. Skip that
+ * work away from contrast edges. Cap the span for small LED matrices. */
+static const char fxaa_fragment[] =
+    "#version 310 es\n"
+    "precision mediump float;\n"
+    "uniform mediump sampler2D source;\n"
+    "uniform vec2 texel;\n"
+    "out vec4 color;\n"
+    "float luma(vec3 rgb) { return dot(rgb, vec3(0.299, 0.587, 0.114)); }\n"
+    "void main() {\n"
+    "    vec2 uv = gl_FragCoord.xy * texel;\n"
+    "    vec4 center = texture(source, uv);\n"
+    "    float nw = luma(textureOffset(source, uv, ivec2(-1,  1)).rgb);\n"
+    "    float ne = luma(textureOffset(source, uv, ivec2( 1,  1)).rgb);\n"
+    "    float sw = luma(textureOffset(source, uv, ivec2(-1, -1)).rgb);\n"
+    "    float se = luma(textureOffset(source, uv, ivec2( 1, -1)).rgb);\n"
+    "    float mid = luma(center.rgb);\n"
+    "    float lo = min(mid, min(min(nw, ne), min(sw, se)));\n"
+    "    float hi = max(mid, max(max(nw, ne), max(sw, se)));\n"
+    "    if (hi - lo < max(1.0 / 32.0, hi * 0.125)) {\n"
+    "        color = center;\n"
+    "        return;\n"
+    "    }\n"
+    "    vec2 dir = vec2((sw + se) - (nw + ne), (ne + se) - (nw + sw));\n"
+    "    float reduce = max((nw + ne + sw + se) * (0.25 / 8.0), 1.0 / 128.0);\n"
+    "    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -4.0, 4.0) * texel;\n"
+    "    vec3 a = 0.5 * (textureLod(source, uv - dir / 6.0, 0.0).rgb\n"
+    "                  + textureLod(source, uv + dir / 6.0, 0.0).rgb);\n"
+    "    vec3 b = 0.5 * a + 0.25 * (textureLod(source, uv - dir * 0.5, 0.0).rgb\n"
+    "                             + textureLod(source, uv + dir * 0.5, 0.0).rgb);\n"
+    "    float lb = luma(b);\n"
+    "    color = vec4(lb < lo || lb > hi ? a : b, center.a);\n"
+    "}\n";
+
+static h75_status fxaa_open(h75_media *m, h75_error *e) {
+    static const char vertex[] =
+        "#version 310 es\n"
+        "precision mediump float;\n"
+        "void main() {\n"
+        "    vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
+        "    gl_Position = vec4(p * 4.0 - 1.0, 0.0, 1.0);\n"
+        "}\n";
+    GLuint vs = compile(vertex, GL_VERTEX_SHADER, e);
+    GLuint fs = vs ? compile(fxaa_fragment, GL_FRAGMENT_SHADER, e) : 0;
+    if (fs)
+        m->fxaa_program = link_program(vs, fs, e);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (!m->fxaa_program)
+        return e ? e->code : H75_INVALID;
+
+    /* Reserve a unit beyond iChannel0..3 so neither pass rebinds textures
+     * per frame. Only the FXAA program samples the scene attachment. */
+    glActiveTexture(GL_TEXTURE4);
+    glBindTexture(GL_TEXTURE_2D, m->texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glUseProgram(m->fxaa_program);
+    glUniform1i(glGetUniformLocation(m->fxaa_program, "source"), 4);
+    glUniform2f(glGetUniformLocation(m->fxaa_program, "texel"),
+                1.f / (float)m->width, 1.f / (float)m->height);
+
+    /* The result is only read back, never sampled; no second texture needed. */
+    glGenRenderbuffers(1, &m->fxaa_color);
+    glBindRenderbuffer(GL_RENDERBUFFER, m->fxaa_color);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, (GLsizei)m->width, (GLsizei)m->height);
+    glGenFramebuffers(1, &m->fxaa_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, m->fxaa_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, m->fxaa_color);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    GLenum error = glGetError();
+    if (status != GL_FRAMEBUFFER_COMPLETE || error != GL_NO_ERROR)
+        return h75_fail(e, H75_IO, "FXAA framebuffer setup failed (status 0x%x, GL error 0x%x)",
+                        status, error);
+    return H75_OK;
+}
+
+static h75_status shader_open(h75_media *m, const char *path, bool fxaa, h75_error *e) {
     bool expected = false;
     if (!atomic_compare_exchange_strong(&shader_active, &expected, true))
         return h75_fail(e, H75_BUSY, "one active EGL shader session is supported per process");
@@ -186,20 +285,16 @@ static h75_status shader_open(h75_media *m, const char *path, h75_error *e) {
             glDeleteShader(fs);
         return e ? e->code : H75_INVALID;
     }
-    m->program = glCreateProgram();
-    glAttachShader(m->program, vs);
-    glAttachShader(m->program, fs);
-    glLinkProgram(m->program);
+    m->program = link_program(vs, fs, e);
     glDeleteShader(vs);
     glDeleteShader(fs);
-    GLint ok = 0;
-    glGetProgramiv(m->program, GL_LINK_STATUS, &ok);
-    if (!ok) {
-        char log[440];
-        glGetProgramInfoLog(m->program, sizeof(log), NULL, log);
-        return h75_fail(e, H75_INVALID, "shader linking: %s", log);
-    }
+    if (!m->program)
+        return e ? e->code : H75_INVALID;
     glUseProgram(m->program);
+    m->time_loc = glGetUniformLocation(m->program, "iTime");
+    m->global_time_loc = glGetUniformLocation(m->program, "iGlobalTime");
+    m->delta_loc = glGetUniformLocation(m->program, "iTimeDelta");
+    m->frame_loc = glGetUniformLocation(m->program, "iFrame");
     const GLfloat vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     glGenBuffers(1, &m->vbo);
     glBindBuffer(GL_ARRAY_BUFFER, m->vbo);
@@ -265,7 +360,7 @@ static h75_status shader_open(h75_media *m, const char *path, h75_error *e) {
     m->pixels = malloc((size_t)m->width * m->height * 4);
     if (!m->pixels)
         return h75_fail(e, H75_MEMORY, "shader readback storage");
-    return H75_OK;
+    return fxaa ? fxaa_open(m, e) : H75_OK;
 }
 static h75_status video_open(h75_media *m, const char *path, h75_error *e) {
     struct stat st;
@@ -307,7 +402,7 @@ static h75_status video_open(h75_media *m, const char *path, h75_error *e) {
     return H75_OK;
 }
 h75_status h75_media_open(h75_media **out, const char *path, bool video, uint32_t w, uint32_t h,
-                          bool preserve_aspect, const atomic_bool *stop, h75_error *e) {
+                          bool preserve_aspect, bool fxaa, const atomic_bool *stop, h75_error *e) {
     *out = NULL;
     h75_media *m = calloc(1, sizeof(*m));
     if (!m)
@@ -318,7 +413,7 @@ h75_status h75_media_open(h75_media **out, const char *path, bool video, uint32_
     m->height = h;
     m->stop = stop;
     m->fd = -1;
-    h75_status s = video ? video_open(m, path, e) : shader_open(m, path, e);
+    h75_status s = video ? video_open(m, path, e) : shader_open(m, path, fxaa, e);
     if (s) {
         h75_media_close(m);
         return s;
@@ -334,11 +429,16 @@ int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts
     if (!m->video) {
         glUseProgram(m->program);
         glBindFramebuffer(GL_FRAMEBUFFER, m->fbo);
-        glUniform1f(glGetUniformLocation(m->program, "iTime"), time);
-        glUniform1f(glGetUniformLocation(m->program, "iGlobalTime"), time);
-        glUniform1f(glGetUniformLocation(m->program, "iTimeDelta"), dt);
-        glUniform1i(glGetUniformLocation(m->program, "iFrame"), (GLint)m->frame_index++);
+        glUniform1f(m->time_loc, time);
+        glUniform1f(m->global_time_loc, time);
+        glUniform1f(m->delta_loc, dt);
+        glUniform1i(m->frame_loc, (GLint)m->frame_index++);
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (m->fxaa_program) {
+            glBindFramebuffer(GL_FRAMEBUFFER, m->fxaa_fbo);
+            glUseProgram(m->fxaa_program);
+            glDrawArrays(GL_TRIANGLES, 0, 3);
+        }
         glReadPixels(0, 0, (GLsizei)m->width, (GLsizei)m->height, GL_RGBA, GL_UNSIGNED_BYTE,
                      m->pixels);
         GLenum error = glGetError();
@@ -462,6 +562,12 @@ void h75_media_close(h75_media *m) {
             if (m->texture)
                 glDeleteTextures(1, &m->texture);
             glDeleteTextures(4, m->channels);
+            if (m->fxaa_program)
+                glDeleteProgram(m->fxaa_program);
+            if (m->fxaa_fbo)
+                glDeleteFramebuffers(1, &m->fxaa_fbo);
+            if (m->fxaa_color)
+                glDeleteRenderbuffers(1, &m->fxaa_color);
             eglMakeCurrent(m->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
         if (m->surface != EGL_NO_SURFACE)

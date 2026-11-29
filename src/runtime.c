@@ -32,7 +32,7 @@ struct h75_runtime {
     size_t bytes;
     h75_resource *content;
     char *path;
-    bool video, loop;
+    bool video, loop, shader_fxaa;
     float time_scale;
     uint32_t *gpio;
     int gpio_model, lock_fd;
@@ -1089,7 +1089,7 @@ static void *content_main(void *arg) {
     uint64_t start = h75_now_ns(), previous = start, index = 0;
     if (r->path)
         s = h75_media_open(&media, r->path, r->video, r->config.width, r->config.height,
-                           r->config.video_preserve_aspect, &r->content_stop, &e);
+                           r->config.video_preserve_aspect, r->shader_fxaa, &r->content_stop, &e);
     start = previous = h75_now_ns();
     if (s && !atomic_load(&r->stop) && !atomic_load(&r->content_stop))
         worker_fail(r, &e);
@@ -1128,7 +1128,8 @@ static void *content_main(void *arg) {
                     h75_media_close(media);
                     media = NULL;
                     s = h75_media_open(&media, r->path, r->video, r->config.width, r->config.height,
-                                       r->config.video_preserve_aspect, &r->content_stop, &e);
+                                       r->config.video_preserve_aspect, r->shader_fxaa,
+                                       &r->content_stop, &e);
                     start = previous = h75_now_ns();
                     index = 0;
                     continue;
@@ -1184,7 +1185,7 @@ static void *content_main(void *arg) {
     return NULL;
 }
 static h75_status play(h75_runtime *r, h75_resource *list, const char *path, bool video, bool loop,
-                       float scale, h75_error *e) {
+                       float scale, bool fxaa, h75_error *e) {
     if (!isfinite(scale) || scale < 0.001f || scale > 100)
         return h75_fail(e, H75_INVALID, "time scale must be finite and in [0.001,100]");
     if (!r)
@@ -1221,6 +1222,7 @@ static h75_status play(h75_runtime *r, h75_resource *list, const char *path, boo
     h75_resource_retain(list);
     r->video = video;
     r->loop = loop;
+    r->shader_fxaa = fxaa;
     r->time_scale = scale;
     pthread_mutex_lock(&r->error_mutex);
     memset(&r->worker_error, 0, sizeof(r->worker_error));
@@ -1247,13 +1249,19 @@ done:
 h75_status h75_runtime_play(h75_runtime *r, h75_resource *list, h75_error *e) {
     if (!list)
         return h75_fail(e, H75_INVALID, "null retained draw list");
-    return play(r, list, NULL, false, false, 1, e);
+    return play(r, list, NULL, false, false, 1, false, e);
 }
 h75_status h75_runtime_play_file(h75_runtime *r, const char *path, bool video, bool loop,
                                  float scale, h75_resource *overlay, h75_error *e) {
     if (!path || !path[0])
         return h75_fail(e, H75_INVALID, "empty media path");
-    return play(r, overlay, path, video, loop, scale, e);
+    return play(r, overlay, path, video, loop, scale, false, e);
+}
+h75_status h75_runtime_play_shader(h75_runtime *r, const char *path, float scale, bool fxaa,
+                                   h75_resource *overlay, h75_error *e) {
+    if (!path || !path[0])
+        return h75_fail(e, H75_INVALID, "empty shader path");
+    return play(r, overlay, path, false, false, scale, fxaa, e);
 }
 h75_status h75_runtime_content_ready(h75_runtime *r, int timeout, h75_error *e) {
     if (!r)
