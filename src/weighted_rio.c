@@ -105,12 +105,15 @@ h75_status h75_weighted_rio_init(h75_weighted_rio *s, const hub75_display_t *d,
         .steps = rows * d->pwm_bits, .word_count = words,
         .counter_hz = hz, .words = storage};
     const uint32_t preserved = *out & ~(uint32_t)(MASK_DATA | MASK_ADDRESS | MASK_CTRL);
-    unsigned step = 0;
-    for (unsigned row = 0; row < rows; row++)
-        for (unsigned plane = 0; plane < d->pwm_bits; plane++)
-            s->schedule[step++] = (h75_weighted_rio_step){
-                .blank_address = preserved | addresses[row] | PIN_OE,
-                .exposure_ticks = ticks[plane]};
+    const bool plane_major = d->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    for (unsigned step = 0; step < s->steps; step++) {
+        const unsigned row = plane_major ? step % rows : step / s->bits;
+        const unsigned plane = plane_major ? step / rows : step % s->bits;
+        s->schedule[step] = (h75_weighted_rio_step){
+            .blank_address = preserved | addresses[row] | PIN_OE,
+            .source_word = (plane * rows + row) * s->width,
+            .exposure_ticks = ticks[plane]};
+    }
     return H75_OK;
 }
 
@@ -122,19 +125,15 @@ h75_status h75_weighted_rio_prepare(h75_weighted_rio *s,
     s->ready = false;
     if (!planes || count < s->word_count)
         return H75_INVALID;
-    const size_t plane_words = (size_t)s->rows * s->width;
     uint32_t *dst = s->words;
     uint32_t invalid = 0;
-    unsigned step = 0;
-    for (size_t row = 0; row < s->rows; row++) {
-        for (unsigned plane = 0; plane < s->bits; plane++) {
-            const uint32_t *src = planes + plane * plane_words + row * s->width;
-            const uint32_t prefix = s->schedule[step++].blank_address;
-            for (unsigned x = 0; x < s->width; x++) {
-                const uint32_t data = src[x];
-                invalid |= data & ~(uint32_t)MASK_DATA;
-                *dst++ = data | prefix;
-            }
+    for (unsigned step = 0; step < s->steps; step++) {
+        const uint32_t *src = planes + s->schedule[step].source_word;
+        const uint32_t prefix = s->schedule[step].blank_address;
+        for (unsigned x = 0; x < s->width; x++) {
+            const uint32_t data = src[x];
+            invalid |= data & ~(uint32_t)MASK_DATA;
+            *dst++ = data | prefix;
         }
     }
     if (invalid)

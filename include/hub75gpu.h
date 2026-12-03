@@ -256,7 +256,15 @@ typedef uint8_t *(*func_image_mapper_t)(const uint8_t *image_in, uint8_t *image_
  * @brief everything to define the scene and panel configuration 
  * This is a kind of global configuration for the entire system 
  */
-typedef enum { H75_OUTPUT_EQUAL_SLOT = 0, H75_OUTPUT_WEIGHTED_BCM = 1 } h75_output_mode;
+typedef enum {
+    H75_OUTPUT_EQUAL_SLOT = 0,
+    H75_OUTPUT_WEIGHTED_BCM = 1,              /* row-major */
+    H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR = 2
+} h75_output_mode;
+
+static inline bool h75_output_is_weighted(uint32_t mode) {
+    return mode == H75_OUTPUT_WEIGHTED_BCM || mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+}
 typedef enum { H75_COLOR_CIE = 0, H75_COLOR_GAMMA = 1 } h75_color_curve;
 
 typedef struct hub75_display {

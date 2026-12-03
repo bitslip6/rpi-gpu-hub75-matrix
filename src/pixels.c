@@ -32,7 +32,7 @@ void *main_thread_mapper(void *arg)
     debug(" [+] BCM mapper thread starting\n");
 
     hub75_display_t *scene = (hub75_display_t *)arg;
-    const bool weighted = scene->output_mode == H75_OUTPUT_WEIGHTED_BCM;
+    const bool weighted = h75_output_is_weighted(scene->output_mode);
     hub75_error_t (*map_frame)(const hub75_display_t *, uint8_t *) =
         weighted ? hub75_display_map_image_to_weighted_bcm : hub75_display_map_image_to_bcm;
 
@@ -1371,7 +1371,7 @@ hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *sce
 
 __attribute__((hot))
 hub75_error_t hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8_t *image) {
-    if (scene && scene->output_mode == H75_OUTPUT_WEIGHTED_BCM)
+    if (scene && h75_output_is_weighted(scene->output_mode))
         return hub75_display_map_image_to_weighted_bcm(scene, image);
 
     // tone map the bits for the current scene, update if the lookup table if scene tone mapping changes....

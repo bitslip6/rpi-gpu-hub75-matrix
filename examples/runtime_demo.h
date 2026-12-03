@@ -231,15 +231,18 @@ static void runtime_demo_dashboard_update(runtime_demo_dashboard *d, h75_runtime
         runtime_demo_fixed("%ux%u", c->width, c->height),
         runtime_demo_fixed("%ux%u", c->panel_width, c->panel_height),
         runtime_demo_fixed("%u", c->chains), runtime_demo_fixed("%u", c->ports));
+    const bool weighted = h75_output_is_weighted(c->output_mode);
+    const char *mode = c->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR ? "weighted-bcm (plane-major)" :
+                       weighted ? "weighted-bcm" : "equal-slot";
     RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Output {} |  {} |  curve {}  |  {} bits",
         runtime_demo_fixed("%-9s", c->offscreen ? "offscreen" : "GPIO"),
-        runtime_demo_fixed("%-12s", c->output_mode == H75_OUTPUT_WEIGHTED_BCM ? "weighted-bcm" : "equal-slot"),
+        runtime_demo_fixed("%-12s", mode),
         runtime_demo_fixed("%s", c->color_curve == H75_COLOR_CIE ? "CIE" : "gamma"),
-        runtime_demo_fixed("%u", c->output_mode == H75_OUTPUT_WEIGHTED_BCM ? c->pwm_bits : c->bit_depth));
+        runtime_demo_fixed("%u", weighted ? c->pwm_bits : c->bit_depth));
     RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Brightness {}/254  |  playback speed {}x",
         runtime_demo_fixed("%u", c->brightness), runtime_demo_fixed("%.3g", (double)speed));
     RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Dither temporal {}  |  spatial {}{}",
-        runtime_demo_fixed("%s", c->output_mode == H75_OUTPUT_WEIGHTED_BCM ? "n/a" :
+        runtime_demo_fixed("%s", weighted ? "n/a" :
                            c->quant_dither ? "on" : "off"),
         runtime_demo_fixed("%.0f", (double)c->dither),
         runtime_demo_fixed("%s", c->offscreen ? " (offscreen: not applied)" : ""));
@@ -336,7 +339,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
     h75_config_default(&c);
     c.offscreen = false;
     c.color_curve = H75_COLOR_CIE;
-    c.output_mode = H75_OUTPUT_WEIGHTED_BCM;
+    c.output_mode = H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
     unsigned frames = 0, lines = 512, warmup = 50;
     int64_t seconds = -1;
     float speed = 1.f;
@@ -409,7 +412,9 @@ static int hub75_runtime_demo(int argc, char **argv) {
                  "--dither N, -l N (spatial dithering, integer 0..10; default 0/off)\n"
                  "  Spatial: fixed pattern in both modes; temporal: equal-slot only. GPIO output only.\n"
                  "--speed N (shader/video time scale 0.001..100; default 1; independent of FPS)\n"
-                 "--output-mode bcm|weighted-bcm|equal-slot (default bcm) --pwm-bits N --pwm-lsb-ns N\n"
+                 "--output-mode weighted-bcm-plane-major|weighted-bcm|bcm|equal-slot\n"
+                 "  Default: weighted-bcm-plane-major; weighted-bcm and bcm select row-major.\n"
+                 "  --pwm-bits N --pwm-lsb-ns N (weighted modes, same pulse weights)\n"
                  "--color-curve cie|gamma (default cie) --gamma N (weighted GPIO requires Pi 5 RIO)\n"
                  "--seconds N|-1|forever (default forever) --frames N --warmup N --lines N --dump rgba.bin\n"
                  "-v, --verbose (live runtime dashboard on stderr, updates every 500 ms)\n"
@@ -452,6 +457,8 @@ static int hub75_runtime_demo(int argc, char **argv) {
             if (!strcmp(argv[i], "equal-slot")) c.output_mode = H75_OUTPUT_EQUAL_SLOT;
             else if (!strcmp(argv[i], "weighted-bcm") || !strcmp(argv[i], "bcm"))
                 c.output_mode = H75_OUTPUT_WEIGHTED_BCM;
+            else if (!strcmp(argv[i], "weighted-bcm-plane-major"))
+                c.output_mode = H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
             else return runtime_demo_argument_error(option, argv[i]);
             continue;
         }

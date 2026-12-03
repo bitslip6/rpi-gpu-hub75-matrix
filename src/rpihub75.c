@@ -107,7 +107,7 @@ extern hub75_display_t *g_scene;
  */
 void hub75_display_bind_scene(hub75_display_t *scene) {
     size_t weighted_words = 0;
-    if (scene->output_mode == H75_OUTPUT_WEIGHTED_BCM) {
+    if (h75_output_is_weighted(scene->output_mode)) {
         if (cpu_get_pi_model() != 5)
             die("Weighted BCM requires Pi 5 RIO; no fallback is supported\n");
         h75_weighted_lut lut;
@@ -187,7 +187,7 @@ void hub75_display_bind_scene(hub75_display_t *scene) {
 
     // each BCM "frame" is 32 bits (6 bits for addressing, 18 for RGB data)
     const uint16_t half_height = (uint16_t)(scene->panel_height / 2);
-    size_t ring_buf_size = scene->output_mode == H75_OUTPUT_WEIGHTED_BCM
+    size_t ring_buf_size = h75_output_is_weighted(scene->output_mode)
         ? weighted_words * sizeof(uint32_t)
         : (size_t)scene->width * half_height * scene->bit_depth * sizeof(uint32_t);
     // bcm renderer ring
@@ -424,7 +424,7 @@ __attribute__((visibility("hidden")))
 void* h75_legacy_run_pi4(const hub75_display_t *scene) {
 
     int cpu_model = cpu_get_pi_model();
-    if (scene->output_mode == H75_OUTPUT_WEIGHTED_BCM)
+    if (h75_output_is_weighted(scene->output_mode))
         return legacy_weighted_run(scene, cpu_model);
 
     // map the gpio address to we can control the GPIO pins
@@ -639,7 +639,7 @@ void* h75_legacy_run(const hub75_display_t *scene) {
     int cpu_model = cpu_get_pi_model();
     debug(" [+] display_run CPU model %d: mandatory CPU3 affinity verified\n", cpu_model);
 
-    if (scene->output_mode == H75_OUTPUT_WEIGHTED_BCM)
+    if (h75_output_is_weighted(scene->output_mode))
         return legacy_weighted_run(scene, cpu_model);
 
     if (cpu_model < 2) {

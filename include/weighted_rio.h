@@ -10,13 +10,13 @@
  * Initialize/destroy only while blank; zero-initialize before init.
  *
  * Encoder/queue storage stays compact plane-major. Prepare a NEW held frame
- * once into this private, cache-line-aligned row-major staging buffer. Every
- * pixel word already contains address, OE and preserved non-HUB75 output bits.
+ * once into this private, cache-line-aligned staging buffer in scan order.
+ * Every pixel word contains address, OE and preserved non-HUB75 output bits.
  * Repeat cycles do not copy or touch the encoder LUT/image. This adds one
  * uint32_t per encoded word (not expanded clock-high/low pairs).
  */
 typedef struct {
-    uint32_t blank_address;
+    uint32_t blank_address, source_word; /* offset into encoder's plane-major frame */
     uint64_t exposure_ticks;
 } h75_weighted_rio_step;
 
@@ -64,7 +64,9 @@ h75_status h75_weighted_rio_prepare(h75_weighted_rio *scan,
 h75_status h75_weighted_rio_frame_begin(h75_weighted_rio *scan, spsc_semring_t *queue,
                                        const uint32_t **held, long timeout_ms);
 
-/* One FULL cycle: for each row, all planes LSB-first. Pixel kernel is unrolled,
+/* One FULL cycle: all row/plane pairs, in the order selected at init.
+ * LSB-first within each row (row-major) or across rows (plane-major).
+ * Pixel kernel is unrolled,
  * sequential loads + two Out stores per pixel, with no data-dependent branch,
  * timer, stop polling, allocation, lookup or function pointer call per pixel.
  * While exposing, preload the next plane in eight-pixel bursts, retaining the

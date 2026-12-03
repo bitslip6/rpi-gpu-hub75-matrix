@@ -150,11 +150,12 @@ static size_t check_cycle(const h75_weighted_rio *scan) {
     return illuminated_pixels;
 }
 
-static void schedule_and_cycle(void) {
+static void schedule_and_cycle(h75_output_mode mode) {
     for (unsigned rows = 16; rows <= 32; rows += 16)
     for (unsigned bits = 1; bits <= 11; bits += 10) {
         reset(true);
         hub75_display_t d = display(rows, bits);
+        d.output_mode = mode;
         uint32_t address[32]; row_addresses(address, rows);
         h75_weighted_rio scan = {0};
         assert(h75_weighted_rio_init(&scan, &d, 5, regs, address, &flag, true) == H75_OK);
@@ -170,7 +171,7 @@ static void schedule_and_cycle(void) {
         assert_blank();
         for (unsigned y = 0; y < rows; y++)
         for (unsigned p = 0; p < bits; p++) {
-            size_t step = y * bits + p;
+            size_t step = mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR ? p * rows + y : y * bits + p;
             assert(scan.schedule[step].exposure_ticks == (130u << p));
             uint32_t prefix = address[y] | PIN_OE | (1u << 31);
             assert(scan.schedule[step].blank_address == prefix);
@@ -384,13 +385,14 @@ static void overlap_deadlines_and_stops(void) {
     }
 }
 
-static void queue_boundary_case(unsigned rows, unsigned publication) {
+static void queue_boundary_case(unsigned rows, unsigned publication, h75_output_mode mode) {
     reset(true);
     hub75_display_t d = display(rows, 11);
     d.width = 192; d.panel_width = 64; d.num_chains = 3;
 #ifndef ADA_HAT
     d.num_ports = 3; d.height = (uint16_t)(rows * 2 * d.num_ports);
 #endif
+    d.output_mode = mode;
     uint32_t address[32]; row_addresses(address, rows);
     h75_weighted_rio scan = {0};
     assert(h75_weighted_rio_init(&scan, &d, 5, regs, address, &flag, true) == H75_OK);
@@ -478,12 +480,17 @@ static void queue_boundary_case(unsigned rows, unsigned publication) {
 
 static void queue_boundaries(void) {
     for (unsigned rows = 16; rows <= 32; rows += 16)
-        for (unsigned publication = 0; publication < 3; publication++)
-            queue_boundary_case(rows, publication);
+        for (unsigned publication = 0; publication < 3; publication++) {
+            queue_boundary_case(rows, publication, H75_OUTPUT_WEIGHTED_BCM);
+            queue_boundary_case(rows, publication, H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR);
+        }
 }
 
 int main(void) {
-    duration_math(); schedule_and_cycle(); production_row_delivery();
+    duration_math();
+    schedule_and_cycle(H75_OUTPUT_WEIGHTED_BCM);
+    schedule_and_cycle(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR);
+    production_row_delivery();
     cancellation_and_errors(); overlap_deadlines_and_stops(); queue_boundaries();
     puts("Weighted RIO scanner tests passed (RAM only; no pulse timing assertions).");
     return 0;
