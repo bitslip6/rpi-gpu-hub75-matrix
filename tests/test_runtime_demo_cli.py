@@ -231,6 +231,21 @@ class RuntimeDemoCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["frames"], 1)
 
+    def test_plane_major_weighted_mode(self):
+        option = ("--output-mode", "weighted-bcm-plane-major")
+        args = ("--pwm-bits", "10", "--frames", "1", "--warmup", "0", "--verbose")
+        for mode in ((), option, ("--output-mode", "bcm"), ("--output-mode", "weighted-bcm")):
+            with self.subTest(mode=mode):
+                result = self.run_demo(*mode, *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("weighted-bcm", result.stderr)
+                self.assertEqual("weighted-bcm (plane-major)" in result.stderr, mode in ((), option))
+                self.assertIn("10 bits", result.stderr)
+                self.assertIn("Dither temporal n/a", result.stderr)
+        result = self.run_demo(*option, "--quant-dither")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("requires --output-mode equal-slot", result.stderr)
+
     def test_frame_limit_and_inferred_topology(self):
         result = self.run_demo("--width", "192", "--height", "192",
                                "--warmup", "0", "--frames", "2")

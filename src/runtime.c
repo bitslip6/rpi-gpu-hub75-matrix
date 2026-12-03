@@ -131,14 +131,15 @@ h75_status h75_config_validate(const h75_config *c, h75_error *e) {
     if (c->ports < 1 || c->ports > 3 || c->chains < 1 || c->chains > 16 || !c->panel_width ||
         !c->panel_height || c->panel_width > 4096 || c->panel_height > 4096)
         return h75_fail(e, H75_INVALID, "invalid panel topology");
-    if (c->output_mode > H75_OUTPUT_WEIGHTED_BCM || c->color_curve > H75_COLOR_GAMMA ||
+    if (c->output_mode > H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR || c->color_curve > H75_COLOR_GAMMA ||
         c->pwm_bits < 1 || c->pwm_bits > 11 || !c->pwm_lsb_ns)
         return h75_fail(e, H75_INVALID, "invalid output mode, color curve, PWM bits or LSB duration");
     /* Widen before multiplying: even UINT32_MAX ns at 11 bits and 2048
      * scanned rows fits uint64_t. No electrical timing guarantees implied. */
     uint64_t cycle_ns = (uint64_t)c->pwm_lsb_ns * ((1u << c->pwm_bits) - 1) *
                         (c->panel_height / 2);
-    if (c->output_mode == H75_OUTPUT_WEIGHTED_BCM && !cycle_ns)
+    const bool weighted = h75_output_is_weighted(c->output_mode);
+    if (weighted && !cycle_ns)
         return h75_fail(e, H75_INVALID, "weighted cycle requires scanned rows");
     if (c->bit_depth < 32 || c->bit_depth > 64 || c->bit_depth % BIT_DEPTH_ALIGNMENT)
         return h75_fail(e, H75_INVALID, "native BCM mapper supports aligned bit depths 32..64");
@@ -154,17 +155,17 @@ h75_status h75_config_validate(const h75_config *c, h75_error *e) {
         (c->queue_depth & (c->queue_depth - 1)))
         return h75_fail(e, H75_INVALID, "queue depth must be a power of two in 1..32");
     if (!c->offscreen) {
-        if (c->output_mode == H75_OUTPUT_WEIGHTED_BCM && c->queue_depth < 2)
+        if (weighted && c->queue_depth < 2)
             return h75_fail(e, H75_INVALID, "physical weighted output requires queue depth >=2 for held-frame replacement");
 #ifdef ADA_HAT
-        if (c->output_mode == H75_OUTPUT_WEIGHTED_BCM && c->ports != 1)
+        if (weighted && c->ports != 1)
             return h75_fail(e, H75_UNSUPPORTED, "this HAT wiring supports one weighted port only");
 #endif
         if (c->width != c->panel_width * c->chains || c->height != c->panel_height * c->ports ||
             c->width % 16 || c->panel_width % 16 ||
             (c->panel_height != 32 && c->panel_height != 64) ||
             (uint64_t)c->width * (c->panel_height / 2) *
-                (c->output_mode == H75_OUTPUT_WEIGHTED_BCM ? c->pwm_bits : c->bit_depth) *
+                (weighted ? c->pwm_bits : c->bit_depth) *
                 sizeof(uint32_t) > SPSC_MAX_ITEM_SIZE)
             return h75_fail(e, H75_INVALID,
                             "physical topology requires width=panel_width*chains, "
@@ -281,7 +282,7 @@ h75_status h75_runtime_create(const h75_config *c, h75_runtime **out, h75_error 
     if (!d->ring_buf_mapper)
         goto memory_fail;
     if (!c->offscreen) {
-        const uint32_t planes = c->output_mode == H75_OUTPUT_WEIGHTED_BCM ? c->pwm_bits : c->bit_depth;
+        const uint32_t planes = h75_output_is_weighted(c->output_mode) ? c->pwm_bits : c->bit_depth;
         d->ring_buf_renderer = spsc_create(
             c->queue_depth, (size_t)c->width * (c->panel_height / 2) * planes * sizeof(uint32_t));
         if (!d->ring_buf_renderer)
@@ -312,8 +313,8 @@ static void *sink_main(void *arg) {
     h75_runtime *r = arg;
     hub75_display_t *d = r->display;
     hub75_error_t (*map_frame)(const hub75_display_t *, uint8_t *) =
-        d->output_mode == H75_OUTPUT_WEIGHTED_BCM ? hub75_display_map_image_to_weighted_bcm
-                                                : hub75_display_map_image_to_bcm;
+        h75_output_is_weighted(d->output_mode) ? hub75_display_map_image_to_weighted_bcm
+                                              : hub75_display_map_image_to_bcm;
     while (!atomic_load(&r->stop)) {
 #ifdef H75_TESTING
         if (atomic_load(&sink_paused)) {
@@ -456,13 +457,14 @@ static void *gpio_main(void *arg) {
     gpio_blank(r);
     uint32_t addresses[32];
     unsigned rows = d->panel_height / 2;
+    const bool weighted = h75_output_is_weighted(d->output_mode);
     /* Select the address policy once; weighted exposes newly latched data,
      * unlike the legacy equal-slot shift/exposure pipeline. */
     uint32_t (*address_for_row)(int, uint16_t) =
-        d->output_mode == H75_OUTPUT_WEIGHTED_BCM ? h75_weighted_row_to_address : row_to_address;
+        weighted ? h75_weighted_row_to_address : row_to_address;
     for (unsigned y = 0; y < rows; y++)
         addresses[y] = address_for_row((int)y, (uint16_t)rows);
-    if (d->output_mode == H75_OUTPUT_WEIGHTED_BCM) {
+    if (weighted) {
         gpio_weighted_loop(r, addresses);
         atomic_store(&r->gpio_done, true);
         return NULL;
@@ -559,7 +561,7 @@ static h75_status physical_open(h75_runtime *r, h75_error *e) {
     unsigned model = atomic_load(&gpio_model_mock);
     if (model) {
         r->gpio_model = (int)model;
-        if (r->config.output_mode == H75_OUTPUT_WEIGHTED_BCM && model != 5)
+        if (h75_output_is_weighted(r->config.output_mode) && model != 5)
             return h75_fail(e, H75_UNSUPPORTED, "weighted BCM requires Pi 5 RIO");
         void *memory = INJECT(8) ? MAP_FAILED
                                  : mmap(NULL, 64 * 1024 * 1024, PROT_READ | PROT_WRITE,
@@ -577,7 +579,7 @@ static h75_status physical_open(h75_runtime *r, h75_error *e) {
     r->gpio_model = cpu_get_pi_model();
     if (r->gpio_model < 3 || r->gpio_model > 5)
         return h75_fail(e, H75_UNSUPPORTED, "GPIO requires a supported Raspberry Pi 3/4/5");
-    if (r->config.output_mode == H75_OUTPUT_WEIGHTED_BCM && r->gpio_model != 5)
+    if (h75_output_is_weighted(r->config.output_mode) && r->gpio_model != 5)
         return h75_fail(e, H75_UNSUPPORTED, "weighted BCM requires Pi 5 RIO");
     int fd =
         open(r->gpio_model == 5 ? "/dev/gpiomem0" : "/dev/gpiomem", O_RDWR | O_SYNC | O_CLOEXEC);

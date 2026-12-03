@@ -451,6 +451,8 @@ hub75_display_t *hub75_display_parse_args(int argc, char **argv) {
         case 1000:
             if (!strcmp(optarg, "equal-slot")) scene->output_mode = H75_OUTPUT_EQUAL_SLOT;
             else if (!strcmp(optarg, "weighted-bcm")) scene->output_mode = H75_OUTPUT_WEIGHTED_BCM;
+            else if (!strcmp(optarg, "weighted-bcm-plane-major"))
+                scene->output_mode = H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
             else die("Unknown output mode: %s\n", optarg);
             break;
         case 1001:
@@ -1829,7 +1831,7 @@ void usage(__attribute__((unused))int argc, char **argv) {
         "     -f <fps>          target frames per second  (1-255)   - omit to auto scale fps to 95%% CPU\n"
         "     -p <num ports>    number of ports           (1-3)     - omit to auto calcualte from -x\n"
         "     -c <num chains>   number of panels chained  (1-16)    - omit to auto calcualte from -y\n"
-        "     --output-mode <equal-slot|weighted-bcm> (default equal-slot)\n"
+        "     --output-mode <equal-slot|weighted-bcm|weighted-bcm-plane-major> (default equal-slot)\n"
         "     --pwm-bits <1..11> --pwm-lsb-ns <positive uint32> (defaults 11, 130)\n"
         "     --color-curve <cie|gamma> (weighted only; default cie)\n"
         "       Weighted BCM requires Pi 5 RIO; spatial dither is supported; jitter/-q are legacy-only.\n"

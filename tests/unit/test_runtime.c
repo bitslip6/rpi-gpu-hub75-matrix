@@ -131,10 +131,10 @@ static h75_stats wait_for_scans(h75_runtime *r, uint64_t target) {
     return stats;
 }
 
-static void weighted_physical_ram_model(void) {
+static void weighted_physical_ram_model(h75_output_mode mode) {
     h75_config c;
     h75_config_default(&c);
-    c.output_mode = H75_OUTPUT_WEIGHTED_BCM;
+    c.output_mode = mode;
     c.width = 32; c.panel_width = 16; c.chains = 2;
     c.panel_height = 32; c.height = 32; c.queue_depth = 2;
     h75_error e = {0};
@@ -392,7 +392,9 @@ static void weighted_config(void) {
     assert(h75_config_validate(&c, &e) == H75_INVALID);
     c.color_curve = H75_COLOR_GAMMA;
     assert(h75_config_validate(&c, &e) == H75_OK);
-    c.output_mode = 2;
+    c.output_mode = H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    assert(h75_config_validate(&c, &e) == H75_OK);
+    c.output_mode = H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR + 1;
     assert(h75_config_validate(&c, &e) == H75_INVALID);
     h75_config_default(&c);
     c.size--;
@@ -514,7 +516,8 @@ int main(void) {
     failures();
     assert(!atomic_load(&h75_fake_sets) && !atomic_load(&h75_fake_gets));
     physical_ram_model();
-    weighted_physical_ram_model();
+    weighted_physical_ram_model(H75_OUTPUT_WEIGHTED_BCM);
+    weighted_physical_ram_model(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR);
     h75_fake_affinity_reset();
 #endif
     null_arguments();
