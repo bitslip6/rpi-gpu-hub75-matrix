@@ -23,8 +23,9 @@
 extern const char *shadertoy_header, *vertex_shader_source;
 extern char *h75_shader_preprocess(const char *src);
 struct h75_media {
-    bool video, flushing, shader_claim, preserve_aspect;
-    uint32_t width, height, frame_index;
+    bool video, has_shader, rgb10a2, flushing, shader_claim, preserve_aspect;
+    bool video_loaded, video_pending, video_eof;
+    uint32_t width, height, frame_index, video_frame_index;
     const atomic_bool *stop;
     int fd, stream;
     struct gbm_device *gbm;
@@ -33,15 +34,16 @@ struct h75_media {
     EGLSurface surface;
     GLuint program, texture, fbo, vbo, channels[4];
     GLuint fxaa_program, fxaa_fbo, fxaa_color;
-    GLint time_loc, global_time_loc, delta_loc, frame_loc;
-    uint8_t *pixels;
+    GLint time_loc, global_time_loc, delta_loc, frame_loc, channel_time0_loc;
+    uint8_t *pixels, *video_rgba;
+    char *video_path;
     AVFormatContext *format;
     AVCodecContext *codec;
     AVFrame *frame;
     AVPacket *packet;
     struct SwsContext *scaler;
     int64_t first_pts;
-    float fallback_fps, last_pts;
+    float fallback_fps, last_pts, pending_pts, eof_pts;
 };
 static atomic_bool shader_active = false;
 static int interrupted(void *arg) {
@@ -188,7 +190,8 @@ static h75_status fxaa_open(h75_media *m, h75_error *e) {
     /* The result is only read back, never sampled; no second texture needed. */
     glGenRenderbuffers(1, &m->fxaa_color);
     glBindRenderbuffer(GL_RENDERBUFFER, m->fxaa_color);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, (GLsizei)m->width, (GLsizei)m->height);
+    glRenderbufferStorage(GL_RENDERBUFFER, m->rgb10a2 ? GL_RGB10_A2 : GL_RGBA8,
+                          (GLsizei)m->width, (GLsizei)m->height);
     glGenFramebuffers(1, &m->fxaa_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, m->fxaa_fbo);
     glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, m->fxaa_color);
@@ -295,6 +298,7 @@ static h75_status shader_open(h75_media *m, const char *path, bool fxaa, h75_err
     m->global_time_loc = glGetUniformLocation(m->program, "iGlobalTime");
     m->delta_loc = glGetUniformLocation(m->program, "iTimeDelta");
     m->frame_loc = glGetUniformLocation(m->program, "iFrame");
+    m->channel_time0_loc = glGetUniformLocation(m->program, "iChannelTime[0]");
     const GLfloat vertices[] = {-1, -1, 1, -1, -1, 1, 1, 1};
     glGenBuffers(1, &m->vbo);
     glBindBuffer(GL_ARRAY_BUFFER, m->vbo);
@@ -306,13 +310,26 @@ static h75_status shader_open(h75_media *m, const char *path, bool fxaa, h75_err
     }
     glGenTextures(1, &m->texture);
     glBindTexture(GL_TEXTURE_2D, m->texture);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)m->width, (GLsizei)m->height, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, NULL);
+    if (m->rgb10a2) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, (GLsizei)m->width, (GLsizei)m->height, 0,
+                     GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, NULL);
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)m->width, (GLsizei)m->height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+    }
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     glGenFramebuffers(1, &m->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, m->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m->texture, 0);
+    if (m->rgb10a2 && glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        /* Fallback to RGBA8 if an ES3 driver does not support RGB10_A2 FBOs. */
+        m->rgb10a2 = false;
+        glGetError();
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)m->width, (GLsizei)m->height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, NULL);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m->texture, 0);
+    }
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
         return h75_fail(e, H75_IO, "incomplete shader framebuffer");
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
@@ -323,6 +340,26 @@ static h75_status shader_open(h75_media *m, const char *path, bool fxaa, h75_err
     glUniform3f(glGetUniformLocation(m->program, "iResolution"), (float)m->width, (float)m->height,
                 1);
     for (unsigned i = 0; i < 4; i++) {
+        char uniform[32];
+        if (m->video && i == 0) {
+            /* Video post-processing feeds decoded frames live into iChannel0. */
+            m->video_rgba = calloc((size_t)m->width * m->height * 4, 1);
+            if (!m->video_rgba)
+                return h75_fail(e, H75_MEMORY, "video texture storage");
+            glActiveTexture(GL_TEXTURE0);
+            glGenTextures(1, &m->channels[0]);
+            glBindTexture(GL_TEXTURE_2D, m->channels[0]);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)m->width, (GLsizei)m->height, 0,
+                         GL_RGBA, GL_UNSIGNED_BYTE, m->video_rgba);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glUniform3f(glGetUniformLocation(m->program, "iChannelResolution[0]"),
+                        (float)m->width, (float)m->height, 1.f);
+            glUniform1i(glGetUniformLocation(m->program, "iChannel0"), 0);
+            continue;
+        }
         /* Extend the CLI's sibling texture convention to all four channels. */
         const char *dot = strrchr(path, '.'), *slash = strrchr(path, '/');
         size_t base = dot && (!slash || dot > slash) ? (size_t)(dot - path) : strlen(path);
@@ -351,7 +388,6 @@ static h75_status shader_open(h75_media *m, const char *path, bool fxaa, h75_err
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
         free(texture_path);
-        char uniform[32];
         snprintf(uniform, sizeof(uniform), "iChannelResolution[%u]", i);
         glUniform3f(glGetUniformLocation(m->program, uniform), (float)w, (float)h, 1);
         snprintf(uniform, sizeof(uniform), "iChannel%u", i);
@@ -401,19 +437,57 @@ static h75_status video_open(h75_media *m, const char *path, h75_error *e) {
     m->first_pts = AV_NOPTS_VALUE;
     return H75_OK;
 }
-h75_status h75_media_open(h75_media **out, const char *path, bool video, uint32_t w, uint32_t h,
-                          bool preserve_aspect, bool fxaa, const atomic_bool *stop, h75_error *e) {
+static void video_close(h75_media *m) {
+    if (m->packet)
+        av_packet_free(&m->packet);
+    if (m->frame)
+        av_frame_free(&m->frame);
+    if (m->scaler) {
+        sws_freeContext(m->scaler);
+        m->scaler = NULL;
+    }
+    if (m->codec)
+        avcodec_free_context(&m->codec);
+    if (m->format)
+        avformat_close_input(&m->format);
+    m->stream = -1;
+    m->flushing = false;
+    m->video_loaded = false;
+    m->video_pending = false;
+    m->video_eof = false;
+    m->video_frame_index = 0;
+    m->first_pts = AV_NOPTS_VALUE;
+    m->last_pts = 0.f;
+    m->pending_pts = 0.f;
+    m->eof_pts = 0.f;
+}
+h75_status h75_media_open(h75_media **out, const char *path, const char *shader_path, bool video,
+                          uint32_t w, uint32_t h, bool preserve_aspect, bool fxaa, bool rgb10a2,
+                          const atomic_bool *stop, h75_error *e) {
     *out = NULL;
     h75_media *m = calloc(1, sizeof(*m));
     if (!m)
         return h75_fail(e, H75_MEMORY, "allocating media context");
     m->video = video;
+    m->has_shader = !video || (shader_path != NULL);
+    m->rgb10a2 = m->has_shader && rgb10a2;
     m->preserve_aspect = preserve_aspect;
     m->width = w;
     m->height = h;
     m->stop = stop;
     m->fd = -1;
-    h75_status s = video ? video_open(m, path, e) : shader_open(m, path, fxaa, e);
+    m->stream = -1;
+    m->channel_time0_loc = -1;
+    h75_status s = H75_OK;
+    if (video) {
+        m->video_path = strdup(path);
+        if (!m->video_path)
+            s = h75_fail(e, H75_MEMORY, "copying video path");
+        else
+            s = video_open(m, path, e);
+    }
+    if (!s && m->has_shader)
+        s = shader_open(m, video ? shader_path : path, fxaa, e);
     if (s) {
         h75_media_close(m);
         return s;
@@ -421,38 +495,42 @@ h75_status h75_media_open(h75_media **out, const char *path, bool video, uint32_
     *out = m;
     return H75_OK;
 }
-int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts, h75_error *e) {
-    if (atomic_load(m->stop)) {
-        h75_fail(e, H75_CANCELLED, "media stopped");
+bool h75_media_is_rgb10a2(const h75_media *m) {
+    return m && m->rgb10a2;
+}
+h75_status h75_media_rewind(h75_media *m, h75_error *e) {
+    if (!m || !m->video || !m->video_path)
+        return h75_fail(e, H75_INVALID, "media stream cannot be rewound");
+    video_close(m);
+    return video_open(m, m->video_path, e);
+}
+static int render_shader_frame(h75_media *m, uint8_t *rgba, float time, float dt, h75_error *e) {
+    glUseProgram(m->program);
+    glBindFramebuffer(GL_FRAMEBUFFER, m->fbo);
+    glUniform1f(m->time_loc, time);
+    glUniform1f(m->global_time_loc, time);
+    glUniform1f(m->delta_loc, dt);
+    glUniform1i(m->frame_loc, (GLint)m->frame_index++);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    if (m->fxaa_program) {
+        glBindFramebuffer(GL_FRAMEBUFFER, m->fxaa_fbo);
+        glUseProgram(m->fxaa_program);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glReadPixels(0, 0, (GLsizei)m->width, (GLsizei)m->height, GL_RGBA,
+                 m->rgb10a2 ? GL_UNSIGNED_INT_2_10_10_10_REV : GL_UNSIGNED_BYTE, m->pixels);
+    GLenum error = glGetError();
+    if (error != GL_NO_ERROR) {
+        h75_fail(e, H75_IO, "GL render/readback error 0x%x", error);
         return -1;
     }
-    if (!m->video) {
-        glUseProgram(m->program);
-        glBindFramebuffer(GL_FRAMEBUFFER, m->fbo);
-        glUniform1f(m->time_loc, time);
-        glUniform1f(m->global_time_loc, time);
-        glUniform1f(m->delta_loc, dt);
-        glUniform1i(m->frame_loc, (GLint)m->frame_index++);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        if (m->fxaa_program) {
-            glBindFramebuffer(GL_FRAMEBUFFER, m->fxaa_fbo);
-            glUseProgram(m->fxaa_program);
-            glDrawArrays(GL_TRIANGLES, 0, 3);
-        }
-        glReadPixels(0, 0, (GLsizei)m->width, (GLsizei)m->height, GL_RGBA, GL_UNSIGNED_BYTE,
-                     m->pixels);
-        GLenum error = glGetError();
-        if (error != GL_NO_ERROR) {
-            h75_fail(e, H75_IO, "GL render/readback error 0x%x", error);
-            return -1;
-        }
-        /* Normalize GL's bottom-up origin before compositing text or CPU layers. */
-        size_t row = (size_t)m->width * 4;
-        for (uint32_t y = 0; y < m->height; y++)
-            memcpy(rgba + (size_t)y * row, m->pixels + (size_t)(m->height - 1 - y) * row, row);
-        *pts = -1;
-        return 0;
-    }
+    /* Normalize GL's bottom-up origin before compositing text or CPU layers. */
+    size_t row = (size_t)m->width * 4;
+    for (uint32_t y = 0; y < m->height; y++)
+        memcpy(rgba + (size_t)y * row, m->pixels + (size_t)(m->height - 1 - y) * row, row);
+    return 0;
+}
+static int decode_video_frame(h75_media *m, uint8_t *rgba, float *pts, h75_error *e) {
     for (;;) {
         if (atomic_load(m->stop)) {
             h75_fail(e, H75_CANCELLED, "decoder stopped");
@@ -461,14 +539,13 @@ int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts
         int result = avcodec_receive_frame(m->codec, m->frame);
         if (result == 0) {
             int w, h, x, y;
-            AVRational sar = av_guess_sample_aspect_ratio(m->format,
-                                m->format->streams[m->stream], m->frame);
-            video_fit(m->frame->width, m->frame->height, sar.num, sar.den,
-                      (int)m->width, (int)m->height, m->preserve_aspect,
-                      &w, &h, &x, &y);
+            AVRational sar =
+                av_guess_sample_aspect_ratio(m->format, m->format->streams[m->stream], m->frame);
+            video_fit(m->frame->width, m->frame->height, sar.num, sar.den, (int)m->width,
+                      (int)m->height, m->preserve_aspect, &w, &h, &x, &y);
             m->scaler = sws_getCachedContext(m->scaler, m->frame->width, m->frame->height,
-                                             m->frame->format, w, h,
-                                             AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
+                                             m->frame->format, w, h, AV_PIX_FMT_RGBA, SWS_BILINEAR,
+                                             NULL, NULL, NULL);
             if (!m->scaler) {
                 h75_fail(e, H75_MEMORY, "video scaling context");
                 return -1;
@@ -496,9 +573,9 @@ int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts
                     timestamp >= m->first_pts ? (uint64_t)timestamp - (uint64_t)m->first_pts : 0;
                 *pts = (float)ticks * (float)tb.num / (float)tb.den;
             } else
-                *pts = (float)m->frame_index / m->fallback_fps;
+                *pts = (float)m->video_frame_index / m->fallback_fps;
             m->last_pts = *pts;
-            m->frame_index++;
+            m->video_frame_index++;
             av_frame_unref(m->frame);
             return 0;
         }
@@ -538,19 +615,84 @@ int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts
         }
     }
 }
+static int decode_video_flipped(h75_media *m, float *pts, h75_error *e) {
+    int r = decode_video_frame(m, m->pixels, pts, e);
+    if (r != 0)
+        return r;
+    /* Flip FFmpeg's top-down rows into GL's bottom-up texture orientation so
+     * standard Shadertoy uv = fragCoord / iResolution.xy samples upright. */
+    size_t row = (size_t)m->width * 4;
+    for (uint32_t y = 0; y < m->height; y++)
+        memcpy(m->video_rgba + (size_t)y * row, m->pixels + (size_t)(m->height - 1 - y) * row, row);
+    return 0;
+}
+static void upload_video_texture(h75_media *m, float frame_pts) {
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, m->channels[0]);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)m->width, (GLsizei)m->height, GL_RGBA,
+                    GL_UNSIGNED_BYTE, m->video_rgba);
+    if (m->channel_time0_loc >= 0) {
+        glUseProgram(m->program);
+        glUniform1f(m->channel_time0_loc, frame_pts);
+    }
+}
+int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts, h75_error *e) {
+    if (atomic_load(m->stop)) {
+        h75_fail(e, H75_CANCELLED, "media stopped");
+        return -1;
+    }
+    if (!m->video) {
+        if (render_shader_frame(m, rgba, time, dt, e) < 0)
+            return -1;
+        *pts = -1;
+        return 0;
+    }
+    if (!m->has_shader)
+        return decode_video_frame(m, rgba, pts, e);
+    if (!m->video_loaded) {
+        float first_pts = 0.f;
+        int r = decode_video_flipped(m, &first_pts, e);
+        if (r != 0) {
+            *pts = first_pts;
+            return r;
+        }
+        upload_video_texture(m, first_pts);
+        m->video_loaded = true;
+    } else {
+        while (!m->video_eof) {
+            if (!m->video_pending) {
+                int r = decode_video_flipped(m, &m->pending_pts, e);
+                if (r < 0)
+                    return -1;
+                if (r == 1) {
+                    m->video_eof = true;
+                    m->eof_pts = m->pending_pts;
+                    break;
+                }
+                m->video_pending = true;
+            }
+            if (m->pending_pts <= time) {
+                upload_video_texture(m, m->pending_pts);
+                m->video_pending = false;
+            } else {
+                break;
+            }
+        }
+        if (m->video_eof && time >= m->eof_pts) {
+            *pts = m->eof_pts;
+            return 1;
+        }
+    }
+    if (render_shader_frame(m, rgba, time, dt, e) < 0)
+        return -1;
+    *pts = -1;
+    return 0;
+}
 void h75_media_close(h75_media *m) {
     if (!m)
         return;
-    if (m->packet)
-        av_packet_free(&m->packet);
-    if (m->frame)
-        av_frame_free(&m->frame);
-    if (m->scaler)
-        sws_freeContext(m->scaler);
-    if (m->codec)
-        avcodec_free_context(&m->codec);
-    if (m->format)
-        avformat_close_input(&m->format);
+    video_close(m);
+    free(m->video_path);
     if (m->display != EGL_NO_DISPLAY) {
         if (m->context != EGL_NO_CONTEXT && eglGetCurrentContext() == m->context) {
             if (m->vbo)
@@ -582,6 +724,7 @@ void h75_media_close(h75_media *m) {
         close(m->fd);
     if (m->shader_claim)
         atomic_store(&shader_active, false);
+    free(m->video_rgba);
     free(m->pixels);
     free(m);
 }

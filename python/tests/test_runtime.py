@@ -181,6 +181,8 @@ class ValidationTests(unittest.TestCase):
         c = h.DisplayConfig()
         self.assertEqual(c.output_mode, h.OutputMode.EQUAL_SLOT)
         self.assertEqual((c.bit_depth, c.pwm_bits, c.pwm_lsb_ns), (64, 11, 130))
+        self.assertEqual((c.frame_pause_us, c.rt_sched, c.pio_oe, c.video_record, c.auto_trim_dark),
+                         (0, True, False, False, False))
         self.assertEqual(c.color_curve, h.ColorCurve.CIE)
         for bits in (1, 11):
             for curve in h.ColorCurve:
@@ -191,8 +193,23 @@ class ValidationTests(unittest.TestCase):
                         with d.frame() as f:
                             f.clear((3, 17, 91))
                         self.assertEqual(d.snapshot(), bytes((3, 17, 91, 255)) * 256)
-                        self.assertEqual(d.stats()["mapped"], 0)
-                        self.assertEqual(d.stats()["scanned"], 0)
+                        stats = d.stats()
+                        self.assertEqual(stats["mapped"], 0)
+                        self.assertEqual(stats["scanned"], 0)
+                        self.assertEqual(stats["active_pwm_bits"], bits)
+        # auto_trim_dark is rejected on equal-slot and trims active_pwm_bits on weighted modes.
+        with self.assertRaises(ValueError):
+            h.Display(h.DisplayConfig(offscreen=True, output_mode=h.OutputMode.EQUAL_SLOT,
+                                      auto_trim_dark=True))
+        with h.Display(h.DisplayConfig(width=192, height=192, panel_width=64, panel_height=64,
+                                       ports=3, chains=3, offscreen=True,
+                                       output_mode=h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR,
+                                       pwm_bits=11, pwm_lsb_ns=130, brightness=64,
+                                       auto_trim_dark=True)) as d:
+            stats = d.stats()
+            self.assertEqual(stats["active_pwm_bits"], 8)
+            self.assertEqual(stats["pio_dma_xfers"], 0)
+            self.assertEqual(stats["pio_dma_underruns"], 0)
 
     def test_weighted_physical_queue_requires_successor_slot(self):
         # Constructor validation only; never opens GPIO or starts a scanner.
@@ -212,9 +229,11 @@ class ValidationTests(unittest.TestCase):
                  dict(brightness=255), dict(queue_depth=3), dict(ports=4), dict(chains=17),
                  dict(panel_order=8), dict(gamma=float("nan")), dict(dither=float("inf")),
                  dict(offscreen=1), dict(mapping=99),
-                 dict(output_mode=2), dict(color_curve=2), dict(pwm_bits=0),
+                 dict(output_mode=3), dict(color_curve=2), dict(pwm_bits=0),
                  dict(pwm_bits=12), dict(pwm_lsb_ns=0), dict(pwm_lsb_ns=-1),
-                 dict(pwm_lsb_ns=2**32), dict(pwm_lsb_ns=1.5)]
+                 dict(pwm_lsb_ns=2**32), dict(pwm_lsb_ns=1.5),
+                 dict(frame_pause_us=50001), dict(frame_pause_us=-1), dict(rt_sched=1), dict(pio_oe=1),
+                 dict(video_record=1), dict(auto_trim_dark=1)]
         for case in cases:
             with self.subTest(case=case):
                 values = dict(offscreen=True)
@@ -225,6 +244,27 @@ class ValidationTests(unittest.TestCase):
     def test_invalid_physical_topology_before_activation(self):
         with self.assertRaises(ValueError):
             h.Display(h.DisplayConfig(width=65))
+
+    def test_validate_config_without_runtime_allocation(self):
+        h.DisplayConfig(width=16, height=16, offscreen=True).validate()
+        h.validate_config(h.DisplayConfig(width=128, height=128, panel_width=64, panel_height=64,
+                                          ports=2, chains=2, offscreen=False))
+        with self.assertRaises(ValueError):
+            h.DisplayConfig(width=65, offscreen=False).validate()
+        with self.assertRaises(ValueError):
+            h.validate_config(h.DisplayConfig(offscreen=True, output_mode=h.OutputMode.EQUAL_SLOT,
+                                              auto_trim_dark=True))
+        with self.assertRaises(TypeError):
+            h.validate_config({"offscreen": True})
+
+    def test_public_exports_and_image_properties(self):
+        for symbol in ("OutputMode", "ColorCurve", "validate_config"):
+            self.assertIn(symbol, h.__all__)
+        im = h.Image(4, 3)
+        self.assertEqual((im.width, im.height, im.dimensions), (4, 3, (4, 3)))
+        with im.view() as view:
+            self.assertEqual(len(view), 4 * 3 * 4)
+        im.close()
 
     def test_interruption_after_acquire_returns_lease(self):
         with display() as d:
@@ -374,6 +414,39 @@ class ImageTests(unittest.TestCase):
         self.assertEqual(im.tobytes(), buf.tobytes())
         with self.assertRaises(ValueError):
             h.Image(1, 4, buf)
+
+    def test_blit_destination_dimensions(self):
+        im = h.Image(2, 2, bytes((200, 40, 80, 255)) * 4)
+        with display(16, 16) as d:
+            with d.frame() as f:
+                f.clear((0, 0, 0)).blit(im, x=2, y=3, width=6, height=4)
+            snap = d.snapshot()
+            for y in range(16):
+                for x in range(16):
+                    off = (y * 16 + x) * 4
+                    inside = 2 <= x < 8 and 3 <= y < 7
+                    expected = bytes((200, 40, 80, 255)) if inside else bytes((0, 0, 0, 255))
+                    self.assertEqual(snap[off:off + 4], expected)
+            raw = bytes((10, 220, 30, 255)) * 4
+            with d.frame() as f:
+                f.clear((0, 0, 0)).blit(raw, x=1, y=1, width=2, height=2, dst_width=5, dst_height=3)
+            snap = d.snapshot()
+            for y in range(16):
+                for x in range(16):
+                    off = (y * 16 + x) * 4
+                    inside = 1 <= x < 6 and 1 <= y < 4
+                    expected = bytes((10, 220, 30, 255)) if inside else bytes((0, 0, 0, 255))
+                    self.assertEqual(snap[off:off + 4], expected)
+            with d.frame() as f:
+                with self.assertRaises(ValueError):
+                    f.blit(im, width=4, dst_width=4)
+                with self.assertRaises(ValueError):
+                    f.blit(im, width=0, height=4)
+                with self.assertRaises(ValueError):
+                    f.blit(im, scale=0)
+                with self.assertRaises(ValueError):
+                    f.blit(im, dst_height=-2)
+        im.close()
 
 
 class RetainedTests(unittest.TestCase):
@@ -582,6 +655,52 @@ class RetainedTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             h.Mesh.primitive("sphere", subdivisions=30)
 
+    def test_scene_zbuffer_occludes_by_depth(self):
+        scene = h.Scene3D(ambient=(1, 1, 1))
+        near = h.Mesh.cube()
+        near.set_color((255, 0, 0))
+        far = h.Mesh.cube()
+        far.set_color((0, 0, 255))
+        # Near red cube added BEFORE far larger blue cube must stay in front.
+        scene.add(near, h.Transform(position=(0, 0, 1.5)))
+        scene.add(far, h.Transform(position=(0, 0, -1.5), scale=(2, 2, 2)))
+        cam = h.Camera(position=(0, 0, 5), target=(0, 0, 0), aspect=1)
+        with display(32, 32) as d:
+            with d.frame() as f:
+                f.clear((0, 0, 0)).render(scene, cam)
+            px = d.snapshot()[(16 * 32 + 16) * 4:(16 * 32 + 16) * 4 + 4]
+            self.assertGreater(px[0], 200)
+            self.assertLess(px[2], 50)
+
+    def test_custom_mesh_receives_directional_lighting(self):
+        vertices = array("f", [-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0])
+        faces = array("I", [0, 1, 2, 0, 2, 3])
+        quad = h.Mesh(vertices, faces=faces)
+        scene = h.Scene3D(ambient=(0, 0, 0))
+        scene.add(quad)
+        light = scene.directional_light((0, 0, -1), color=(1, 1, 1), intensity=1.0)
+        cam = h.Camera(position=(0, 0, 5), target=(0, 0, 0), aspect=1)
+        center = (16 * 32 + 16) * 4
+        with display(32, 32) as d:
+            with d.frame() as f:
+                f.clear((0, 0, 0)).render(scene, cam)
+            lit = d.snapshot()[center:center + 3]
+            self.assertTrue(all(ch > 200 for ch in lit), lit)
+            light.set(direction=(0, 0, 1))
+            with d.frame() as f:
+                f.clear((0, 0, 0)).render(scene, cam)
+            dark = d.snapshot()[center:center + 3]
+            self.assertEqual(dark, bytes((0, 0, 0)))
+
+    def test_play_video_shader_validation(self):
+        with display() as d:
+            with self.assertRaises(ValueError):
+                d.play_video("missing.mp4", fxaa=True)
+            with self.assertRaises(ValueError):
+                d.play_video("", shader="missing.glsl")
+            with self.assertRaises(ValueError):
+                d.play_video("missing.mp4", shader="")
+
     def test_cpu_unsupported_media(self):
         if h.capabilities()["shader"]:
             self.skipTest("GPU build")
@@ -589,7 +708,11 @@ class RetainedTests(unittest.TestCase):
             with self.assertRaises(h.UnsupportedError):
                 d.play_shader("missing.glsl")
             with self.assertRaises(h.UnsupportedError):
+                d.play_shader("missing.glsl", fxaa=True)
+            with self.assertRaises(h.UnsupportedError):
                 d.play_video("missing.mp4")
+            with self.assertRaises(h.UnsupportedError):
+                d.play_video("missing.mp4", shader="missing.glsl")
 
 
 class ReentrantArgumentTests(unittest.TestCase):
@@ -739,6 +862,254 @@ finally:
             self.skipTest("no subinterpreter test module")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("rejected", result.stdout)
+
+
+class Phase2Tests(unittest.TestCase):
+    def test_panel_calibration_validation_and_weighted_plan(self):
+        cfg = h.DisplayConfig(
+            width=128, height=64, panel_width=64, panel_height=64,
+            ports=1, chains=2, offscreen=True,
+            output_mode=h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR,
+            brightness=64, auto_trim_dark=True, frame_pause_us=200,
+            panel_scales=((1.0, 1.0, 1.0), (0.8, 0.9, 1.0)),
+            panel_offsets=((0, 0, 0), (-5, 0, 5)),
+            panel_types=(0, 1),
+        )
+        cfg.validate()
+        h.validate_config(cfg)
+        plan = cfg.weighted_plan()
+        self.assertEqual(set(plan), {"active_bits", "effective_drive", "max_lut_value",
+                                     "est_cycle_us", "est_refresh_hz"})
+        self.assertGreaterEqual(plan["active_bits"], 8)
+        self.assertLess(plan["active_bits"], 11)
+        self.assertGreater(plan["effective_drive"], 0.0)
+        self.assertLessEqual(plan["effective_drive"], 1.0)
+        self.assertGreater(plan["max_lut_value"], 0)
+        self.assertGreater(plan["est_cycle_us"], 0)
+        expected_hz = 1e6 / (plan["est_cycle_us"] + 200)
+        self.assertAlmostEqual(plan["est_refresh_hz"], expected_hz, places=4)
+
+        # Equal-slot rejects weighted_plan()
+        with self.assertRaises(ValueError):
+            h.DisplayConfig(offscreen=True).weighted_plan()
+
+        # Calibration error cases (no silent truncation)
+        for bad in (
+            dict(panel_scales=((1.1, 1.0, 1.0),)),
+            dict(panel_scales=((-0.1, 1.0, 1.0),)),
+            dict(panel_scales=((float("nan"), 1.0, 1.0),)),
+            dict(panel_offsets=((128, 0, 0),)),
+            dict(panel_offsets=((-128, 0, 0),)),
+            dict(panel_scales=((1.0, 1.0, 1.0),), panel_offsets=((0, 0, 0), (1, 1, 1))),
+            dict(panel_types=(0, 1)),
+            dict(chains=2, panel_scales=((1.0, 1.0, 1.0), (0.5, 0.5, 0.5)), panel_types=(0, 2)),
+            dict(ports=3, chains=9, panel_scales=((1.0, 1.0, 1.0), (0.5, 0.5, 0.5))),
+            dict(panel_scales=((1.0, 1.0, 1.0),) * 9),
+        ):
+            with self.assertRaises((ValueError, TypeError)):
+                h.DisplayConfig(offscreen=True, **bad).validate()
+
+        # Offsets alone default scales to 1.0
+        h.DisplayConfig(offscreen=True, chains=2,
+                        panel_offsets=((0, 0, 0), (-3, 4, 5)),
+                        panel_types=(0, 1)).validate()
+
+    def test_upload_frame_fast_path(self):
+        with display(8, 8) as d:
+            rgba = b"".join(bytes((i % 251, (i * 3) % 251, (i * 7) % 251, 220))
+                            for i in range(64))
+            d.upload_frame(rgba, format="RGBA", timeout=1)
+            self.assertEqual(d.snapshot(), rgba)
+
+            # RGB24 with custom padded row_stride
+            stride = 8 * 3 + 4
+            rows = []
+            for y in range(8):
+                row = b"".join(bytes((x * 10, y * 20, 77)) for x in range(8)) + b"\x99" * 4
+                rows.append(row)
+            d.upload_frame(b"".join(rows), format="RGB", row_stride=stride, timeout=1)
+            snap = d.snapshot()
+            expected = b"".join(bytes((x * 10, y * 20, 77, 255))
+                                for y in range(8) for x in range(8))
+            self.assertEqual(snap, expected)
+
+            # Errors
+            with self.assertRaises(ValueError):
+                d.upload_frame(rgba, format="BGR")
+            with self.assertRaises(ValueError):
+                d.upload_frame(rgba[:-1], format="RGBA")
+            with d.frame():
+                with self.assertRaises(h.BusyError):
+                    d.upload_frame(rgba, timeout=0)
+
+        with self.assertRaises(h.StateError):
+            d.upload_frame(rgba)
+
+    def test_3d_mesh_colors_zbuffer_lights_velocity_and_debug(self):
+        with display(32, 32) as d:
+            cam = h.Camera(position=(0, 0, 5), target=(0, 0, 0), aspect=1.0)
+            scene = h.Scene3D(ambient=(1.0, 1.0, 1.0))
+            self.assertTrue(scene.zbuffer_enabled)
+
+            near_mesh = h.Mesh.cube()
+            far_mesh = h.Mesh.cube()
+            # Test per-face colors via both sequence of tuples and uint8 buffer
+            near_mesh.set_colors([(240, 10, 10)] * 12)
+            far_mesh.set_colors(bytes((10, 10, 240)) * 12)
+            with self.assertRaises(ValueError):
+                near_mesh.set_colors([(255, 0, 0)] * 5)
+
+            near_inst = scene.add(near_mesh, h.Transform(position=(0, 0, 1.5)),
+                                  angular_velocity=(0.1, 0.2, 0.3))
+            far_inst = scene.add(far_mesh, h.Transform(position=(0, 0, -1.5), scale=(2, 2, 2)))
+            self.assertEqual(near_inst.id, 0)
+            self.assertEqual(far_inst.id, 1)
+            self.assertAlmostEqual(near_inst.angular_velocity[0], 0.1, places=5)
+            near_inst.angular_velocity = (0.0, 0.0, 0.0)
+            self.assertEqual(near_inst.angular_velocity, (0.0, 0.0, 0.0))
+            with self.assertRaises(AttributeError):
+                near_inst.id = 42  # type: ignore[misc]
+
+            # Z-buffer enabled: near red cube stays in front of far blue cube
+            with d.frame() as f:
+                f.clear().render(scene, cam)
+            px = d.snapshot()
+            center = (16 * 32 + 16) * 4
+            self.assertGreater(px[center], 200)
+            self.assertLess(px[center + 2], 50)
+
+            # Z-buffer disabled: far blue cube drawn second overwrites center
+            scene.zbuffer_enabled = False
+            self.assertFalse(scene.zbuffer_enabled)
+            with d.frame() as f:
+                f.clear().render(scene, cam)
+            px_noz = d.snapshot()
+            self.assertGreater(px_noz[center + 2], 200)
+            self.assertLess(px_noz[center], 50)
+            scene.zbuffer_enabled = True
+
+            # Light getters & pose
+            light = scene.directional_light((-1, -1, -1), color=(0.5, 0.75, 1.0),
+                                            intensity=1.5, shadows=True)
+            self.assertAlmostEqual(light.intensity, 1.5, places=5)
+            self.assertTrue(light.casts_shadows)
+            self.assertTrue(light.shadow_enabled)
+            self.assertAlmostEqual(light.color[0], 0.5, places=5)
+            light.intensity = 2.0
+            light.shadow_zoom = 0.75
+            light.shadow_enabled = False
+            self.assertAlmostEqual(light.intensity, 2.0, places=5)
+            self.assertAlmostEqual(light.shadow_zoom, 0.75, places=5)
+            self.assertFalse(light.shadow_enabled)
+            light.shadow_enabled = True
+            light.set_pose((0, 5, 0), (0, 0, 0))
+            self.assertAlmostEqual(light.direction[0], 0.0, places=5)
+            self.assertAlmostEqual(light.direction[1], -1.0, places=5)
+            self.assertAlmostEqual(light.direction[2], 0.0, places=5)
+            with self.assertRaises(ValueError):
+                light.set_pose((1, 1, 1), (1, 1, 1))
+
+            # Debug checker overlay visibly changes pixels
+            scene.set_debug_checker(True, tile_px=4, strength=0.5, color=(0, 255, 0))
+            with d.frame() as f:
+                f.clear().render(scene, cam)
+            px_chk = d.snapshot()
+            self.assertNotEqual(px_chk, px)
+            scene.set_debug_checker(False)
+
+            # Debug shadow vis + cross-thread deferred shadowmap PNG dump
+            scene.set_debug_shadow_vis(True, light=light, strength=0.5,
+                                       lit_color=(0, 255, 0), shadow_color=(255, 0, 0))
+            with self.assertRaises(ValueError):
+                scene.set_debug_shadow_vis(True, light=99)
+
+            if h.capabilities()["png"]:
+                with tempfile.TemporaryDirectory() as td:
+                    sm_path = Path(td) / "sm_bg.png"
+                    scene.dump_shadowmap(light, sm_path)
+                    batch = h.DrawList().clear().render(scene, cam)
+                    p = d.play(batch)
+                    p.ready(2)
+                    deadline = time.monotonic() + 2.0
+                    while not sm_path.exists() and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    p.stop(2)
+                    self.assertTrue(sm_path.exists())
+                    self.assertTrue(sm_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_2d_rect_circle_blit_subrect_sine_and_png_save(self):
+        with display(16, 16) as d:
+            # Rect + circle + alpha blending + clipping without wrap
+            with d.frame() as f:
+                f.clear((0, 0, 0, 255))
+                f.rect(3, 3, -2, -2, (200, 100, 50, 255))
+                f.rect(2, 2, 4, 4, (0, 0, 255, 128))
+                f.circle(11, 11, 3, (0, 255, 0, 255), filled=True)
+                f.circle(11, 11, 3, (255, 255, 255, 128), filled=False)
+                f.circle(0, 15, 0, (255, 0, 0, 255), filled=False)
+                with self.assertRaises(ValueError):
+                    f.rect(0.5, 0, 2, 2, (255, 0, 0))  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    f.circle(8, 8, -1, (255, 0, 0))
+            px = d.snapshot()
+            self.assertEqual(px[:4], bytes((200, 100, 50, 255)))
+            self.assertEqual(px[(15 * 16 + 15) * 4:(15 * 16 + 15) * 4 + 3], b"\x00\x00\x00")
+            self.assertEqual(px[(15 * 16 + 0) * 4:(15 * 16 + 0) * 4 + 4], bytes((255, 0, 0, 255)))
+            p_card = (11 * 16 + 14) * 4
+            self.assertTrue(126 <= px[p_card] <= 130 and px[p_card + 1] == 255)
+
+            # Sub-rect blit & sine blit
+            atlas = h.Image(4, 4)
+            atlas_bytes = b"".join(
+                bytes((250, 10, 20, 255) if (x >= 2 and y >= 2) else (10, 250, 20, 255))
+                for y in range(4) for x in range(4)
+            )
+            atlas.upload(atlas_bytes)
+            with d.frame() as f:
+                f.clear()
+                f.blit(atlas, x=4, y=4, src_rect=(2, 2, 2, 2))
+                with self.assertRaises(ValueError):
+                    f.blit(atlas, x=0, y=0, src_rect=(3, 3, 2, 2))
+                with self.assertRaises(ValueError):
+                    f.blit(atlas, x=0, y=0, scale=2, sine=(1, 2, 1))
+                with self.assertRaises(ValueError):
+                    f.blit(atlas, x=0, y=0, src_rect=(0, 0, 2, 2), sine=(1, 2, 1))
+            px_sub = d.snapshot()
+            p44 = (4 * 16 + 4) * 4
+            self.assertGreater(px_sub[p44], 230)
+            self.assertLess(px_sub[p44 + 1], 40)
+
+            batch = h.DrawList().clear().blit(atlas, x=4, y=6, sine=(1.0, 2.0, 2.0))
+            with d.frame() as f:
+                f.draw(batch, time=0.0)
+            s0 = d.snapshot()
+            with d.frame() as f:
+                f.draw(batch, time=0.5)
+            s1 = d.snapshot()
+            self.assertNotEqual(s0, s1)
+
+            if h.capabilities()["png"]:
+                with tempfile.TemporaryDirectory() as td:
+                    img_path = Path(td) / "atlas.png"
+                    mv = atlas.view()
+                    try:
+                        with self.assertRaises(h.BusyError):
+                            atlas.save(img_path)
+                    finally:
+                        mv.release()
+                    atlas.save(img_path)
+                    loaded = h.Image.load(img_path)
+                    self.assertEqual(loaded.tobytes(), atlas_bytes)
+                    loaded.close()
+
+                    snap_path = Path(td) / "snap.png"
+                    d.save_snapshot(snap_path)
+                    snap_loaded = h.Image.load(snap_path)
+                    self.assertEqual(snap_loaded.tobytes(), s1)
+                    snap_loaded.close()
+                    with self.assertRaises(OSError):
+                        atlas.save(Path(td) / "no_such_dir" / "out.png")
+            atlas.close()
 
 
 if __name__ == "__main__":

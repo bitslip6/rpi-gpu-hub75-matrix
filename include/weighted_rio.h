@@ -17,18 +17,21 @@
  */
 typedef struct {
     uint32_t blank_address, source_word; /* offset into encoder's plane-major frame */
+    size_t words_offset;                 /* offset into scan-order word buffer */
     uint64_t exposure_ticks;
 } h75_weighted_rio_step;
 
 typedef struct {
-    volatile uint32_t *out, *set, *clear;
+    volatile uint32_t *out, *set, *clear, *in;
     const volatile atomic_bool *run_flag;
-    bool run_value, ready;
+    bool run_value, ready, pio_oe, plane_major, pio_desync_detected;
     uint32_t width, rows, bits, steps;
     size_t word_count;
-    uint64_t counter_hz;
+    uint64_t counter_hz, pio_margin_ticks;
+    uint64_t pio_check_max_ticks, pio_check_mid_ticks, pio_check_guard_ticks;
     uint32_t *words;
-    h75_weighted_rio_step schedule[32 * 11];
+    uint32_t blank_addresses[32];
+    h75_weighted_rio_step schedule[H75_WEIGHTED_MAX_SCHEDULE_STEPS];
 } h75_weighted_rio;
 
 /* Pure integer duration conversion, rounding UP to counter ticks. Validates
@@ -49,6 +52,15 @@ h75_status h75_weighted_rio_init(h75_weighted_rio *scan, const hub75_display_t *
                                 int pi_model, volatile uint32_t *rio_out,
                                 const uint32_t *addresses,
                                 const volatile atomic_bool *run_flag, bool run_value);
+/* Direct-scan variant: builds schedule and snapshots unowned RIO output bits
+ * without allocating a private staging buffer. Caller supplies pre-staged
+ * 64-byte-aligned scan-order buffers (with >=32 trailing prefetch words) to
+ * h75_weighted_rio_cycle_prepared(). */
+h75_status h75_weighted_rio_init_direct(h75_weighted_rio *scan, const hub75_display_t *display,
+                                       int pi_model, volatile uint32_t *rio_out,
+                                       const uint32_t *addresses,
+                                       const volatile atomic_bool *run_flag, bool run_value,
+                                       uint32_t *blank_addresses_out);
 /* Prepare only at a full-cycle boundary while blank, with immutable held input.
  * Checks capacity/data-only words before marking ready. Errors leave OE blank.
  * Do not call again for a repeated held frame. */
@@ -79,6 +91,14 @@ h75_status h75_weighted_rio_frame_begin(h75_weighted_rio *scan, spsc_semring_t *
  * Always drains the final exposure and blanks before returning: no shifting or
  * exposure from another frame crosses the complete-cycle ownership boundary. */
 h75_status h75_weighted_rio_cycle(h75_weighted_rio *scan);
+/* Scan an externally owned, pre-staged scan-order word buffer (e.g., from
+ * rio_scan_pool) without copying into scan->words. */
+h75_status h75_weighted_rio_cycle_prepared(h75_weighted_rio *scan, const uint32_t *words);
+/* Enable/disable hardware PIO-timed PIN_OE mode (Pi 5 RP1). When enabled,
+ * LATCH falling edge triggers the PIO one-shot OE pulse, RIO keeps OE=1
+ * (blank) in its output register, and the scanner waits for hardware PIN_OE
+ * to return HIGH via RIO->In before changing row addresses. */
+void h75_weighted_rio_set_pio_oe(h75_weighted_rio *scan, bool enabled);
 void h75_weighted_rio_blank(h75_weighted_rio *scan);
 void h75_weighted_rio_destroy(h75_weighted_rio *scan);
 

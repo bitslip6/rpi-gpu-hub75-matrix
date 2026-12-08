@@ -7,6 +7,9 @@
 #include "weighted_rio.h"
 #include "gpio_lock.h"
 #include "gpio_affinity.h"
+#include "gpio_rt.h"
+#include "pio_oe.h"
+#include "rio_scan.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -26,12 +29,12 @@ struct h75_runtime {
     atomic_bool stop, content_stop, sink_done, gpio_done, content_done, init_done, paused,
         content_started, gpio_ready;
     pthread_t sink_thread, gpio_thread, content_thread, frame_owner;
-    bool sink_started, gpio_started, leased, physical_claim;
+    bool sink_started, gpio_started, leased, leased_rgb10a2, latest_rgb10a2, physical_claim;
     _Atomic(h75_state) state;
     uint8_t *latest;
     size_t bytes;
     h75_resource *content;
-    char *path;
+    char *path, *shader_path;
     bool video, loop, shader_fxaa;
     float time_scale;
     uint32_t *gpio;
@@ -40,6 +43,15 @@ struct h75_runtime {
     atomic_uint_fast64_t submitted, consumed, mapped, scanned, dropped, queue_wait_ns, render_ns;
     atomic_uint_fast64_t map_ns, copy_ns, scan_ns, latency_ns, latency_total_ns;
     atomic_uint_fast64_t submission_times[32]; /* same ownership/index as RGBA slots */
+    atomic_bool slot_rgb10a2[32];              /* true when slot holds packed GL_RGB10_A2 */
+    rio_scan_pool weighted_pool;
+    uint32_t *weighted_storage;
+    uint32_t weighted_blank_addresses[32];
+    uint64_t weighted_generation;
+    bool use_weighted_pool;
+    atomic_bool weighted_pool_ready, rt_active, mem_locked, pio_oe_active;
+    atomic_uint active_pwm_bits;
+    atomic_uint_fast64_t pio_dma_xfers, pio_dma_underruns;
 };
 static atomic_bool physical_active = false;
 static void pause_ms(void);
@@ -101,7 +113,7 @@ uint32_t hub75_runtime_capabilities(void) {
     return caps;
 }
 const char *hub75_runtime_build(void) {
-    return "hub75-runtime-3;library=0.3.0;rgba8;float32";
+    return "hub75-runtime-8;library=0.3.0;rgba8;float32";
 }
 void h75_config_default(h75_config *c) {
     *c = (h75_config){.size = sizeof(*c),
@@ -116,6 +128,11 @@ void h75_config_default(h75_config *c) {
                       .pwm_bits = 11,
                       .pwm_lsb_ns = 130,
                       .color_curve = H75_COLOR_CIE,
+                      .frame_pause_us = 0,
+                      .rt_sched = true,
+                      .pio_oe = false,
+                      .video_record = false,
+                      .auto_trim_dark = false,
                       .fps = 60,
                       .brightness = 200,
                       .queue_depth = 4,
@@ -134,6 +151,14 @@ h75_status h75_config_validate(const h75_config *c, h75_error *e) {
     if (c->output_mode > H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR || c->color_curve > H75_COLOR_GAMMA ||
         c->pwm_bits < 1 || c->pwm_bits > 11 || !c->pwm_lsb_ns)
         return h75_fail(e, H75_INVALID, "invalid output mode, color curve, PWM bits or LSB duration");
+    if (c->frame_pause_us > 50000u)
+        return h75_fail(e, H75_INVALID, "frame pause must be 0..50000 us");
+    if (!c->offscreen && c->pio_oe && !h75_output_is_weighted(c->output_mode))
+        return h75_fail(e, H75_INVALID, "PIO hardware OE requires weighted BCM output mode");
+    if (!c->offscreen && c->video_record && !h75_output_is_weighted(c->output_mode))
+        return h75_fail(e, H75_INVALID, "video-record sub-frame BCM requires weighted BCM output mode");
+    if (c->auto_trim_dark && !h75_output_is_weighted(c->output_mode))
+        return h75_fail(e, H75_INVALID, "auto-trim-dark requires weighted BCM output mode");
     /* Widen before multiplying: even UINT32_MAX ns at 11 bits and 2048
      * scanned rows fits uint64_t. No electrical timing guarantees implied. */
     uint64_t cycle_ns = (uint64_t)c->pwm_lsb_ns * ((1u << c->pwm_bits) - 1) *
@@ -154,6 +179,20 @@ h75_status h75_config_validate(const h75_config *c, h75_error *e) {
     if (!c->queue_depth || c->queue_depth > SPSC_MAX_CAPACITY ||
         (c->queue_depth & (c->queue_depth - 1)))
         return h75_fail(e, H75_INVALID, "queue depth must be a power of two in 1..32");
+    if (c->num_panel_types > MAX_PANEL_TYPES)
+        return h75_fail(e, H75_INVALID, "num_panel_types must be 0..%u",
+                        (unsigned)MAX_PANEL_TYPES);
+    if (c->num_panel_types > 1) {
+        const uint32_t active_panels = c->ports * c->chains;
+        if (active_panels > MAX_PANELS)
+            return h75_fail(e, H75_INVALID, "panel calibration supports at most %u active panels",
+                            (unsigned)MAX_PANELS);
+        for (uint32_t i = 0; i < active_panels; i++) {
+            if (c->panel_types[i] >= c->num_panel_types)
+                return h75_fail(e, H75_INVALID, "panel_types[%u]=%u exceeds num_panel_types=%u", i,
+                                (unsigned)c->panel_types[i], c->num_panel_types);
+        }
+    }
     if (!c->offscreen) {
         if (weighted && c->queue_depth < 2)
             return h75_fail(e, H75_INVALID, "physical weighted output requires queue depth >=2 for held-frame replacement");
@@ -174,6 +213,36 @@ h75_status h75_config_validate(const h75_config *c, h75_error *e) {
             return h75_fail(e, H75_UNSUPPORTED,
                             "U-mapping is not yet supported by the structured physical topology");
     }
+    return H75_OK;
+}
+h75_status h75_config_weighted_plan(const h75_config *c, h75_weighted_trim_plan *out,
+                                    h75_error *e) {
+    if (!out)
+        return h75_fail(e, H75_INVALID, "null weighted trim plan output");
+    *out = (h75_weighted_trim_plan){0};
+    h75_status s = h75_config_validate(c, e);
+    if (s)
+        return s;
+    if (!h75_output_is_weighted(c->output_mode))
+        return h75_fail(e, H75_INVALID, "weighted plan requires weighted BCM output mode");
+    hub75_display_t d = {.width = (uint16_t)c->width,
+                         .height = (uint16_t)c->height,
+                         .panel_width = (uint16_t)c->panel_width,
+                         .panel_height = (uint16_t)c->panel_height,
+                         .num_ports = (uint8_t)c->ports,
+                         .num_chains = (uint8_t)c->chains,
+                         .output_mode = c->output_mode,
+                         .pwm_bits = c->pwm_bits,
+                         .pwm_lsb_ns = c->pwm_lsb_ns,
+                         .color_curve = c->color_curve,
+                         .frame_pause_us = c->frame_pause_us,
+                         .video_record = c->video_record,
+                         .auto_trim_dark = c->auto_trim_dark,
+                         .brightness = (uint8_t)c->brightness,
+                         .gamma = c->gamma};
+    s = h75_weighted_compute_trim(&d, out);
+    if (s != H75_OK)
+        return h75_fail(e, s, "computing weighted BCM trim plan");
     return H75_OK;
 }
 static void worker_fail(h75_runtime *r, const h75_error *e) {
@@ -234,13 +303,22 @@ h75_status h75_runtime_create(const h75_config *c, h75_runtime **out, h75_error 
     atomic_init(&r->scan_ns, 0);
     atomic_init(&r->latency_ns, 0);
     atomic_init(&r->latency_total_ns, 0);
-    for (unsigned i = 0; i < 32; i++)
+    for (unsigned i = 0; i < 32; i++) {
         atomic_init(&r->submission_times[i], 0);
+        atomic_init(&r->slot_rgb10a2[i], false);
+    }
     atomic_init(&r->sink_done, true);
     atomic_init(&r->gpio_done, true);
     atomic_init(&r->gpio_ready, false);
     atomic_init(&r->content_done, true);
     atomic_init(&r->init_done, false);
+    atomic_init(&r->weighted_pool_ready, false);
+    atomic_init(&r->rt_active, false);
+    atomic_init(&r->mem_locked, false);
+    atomic_init(&r->pio_oe_active, false);
+    atomic_init(&r->active_pwm_bits, 0);
+    atomic_init(&r->pio_dma_xfers, 0);
+    atomic_init(&r->pio_dma_underruns, 0);
     r->display = INJECT(2) ? NULL : hub75_display_new();
     r->latest = INJECT(3) ? NULL : calloc(r->bytes, 1);
     if (!r->display || !r->latest)
@@ -257,6 +335,11 @@ h75_status h75_runtime_create(const h75_config *c, h75_runtime **out, h75_error 
     d->pwm_bits = c->pwm_bits;
     d->pwm_lsb_ns = c->pwm_lsb_ns;
     d->color_curve = c->color_curve;
+    d->frame_pause_us = c->frame_pause_us;
+    d->rt_sched = c->rt_sched;
+    d->pio_oe = c->pio_oe;
+    d->video_record = c->video_record;
+    d->auto_trim_dark = c->auto_trim_dark;
     d->fps = (uint16_t)c->fps;
     d->auto_fps = false;
     d->brightness = (uint8_t)c->brightness;
@@ -266,6 +349,20 @@ h75_status h75_runtime_create(const h75_config *c, h75_runtime **out, h75_error 
     d->quant_dither = c->quant_dither;
     d->jitter_brightness = c->jitter;
     d->panel_order = c->panel_order;
+    d->num_panel_types = (uint8_t)c->num_panel_types;
+    memcpy(d->panel_scale, c->panel_scale, sizeof(d->panel_scale));
+    memcpy(d->panel_offset, c->panel_offset, sizeof(d->panel_offset));
+    memcpy(d->panel_types, c->panel_types, sizeof(d->panel_types));
+    uint32_t active_bits = 0;
+    if (h75_output_is_weighted(c->output_mode)) {
+        h75_weighted_trim_plan trim = {0};
+        if (h75_weighted_compute_trim(d, &trim) != H75_OK) {
+            h75_runtime_destroy(r);
+            return h75_fail(e, H75_INVALID, "computing weighted BCM trim plan");
+        }
+        active_bits = trim.active_bits;
+        atomic_store(&r->active_pwm_bits, active_bits);
+    }
     func_image_mapper_t mappings[] = {NULL, flip_mapper, mirror_mapper, mirror_flip_mapper,
                                       u_mapper_impl};
     func_tone_mapper_t tones[] = {NULL,
@@ -282,12 +379,31 @@ h75_status h75_runtime_create(const h75_config *c, h75_runtime **out, h75_error 
     if (!d->ring_buf_mapper)
         goto memory_fail;
     if (!c->offscreen) {
-        const uint32_t planes = h75_output_is_weighted(c->output_mode) ? c->pwm_bits : c->bit_depth;
-        d->ring_buf_renderer = spsc_create(
-            c->queue_depth, (size_t)c->width * (c->panel_height / 2) * planes * sizeof(uint32_t));
-        if (!d->ring_buf_renderer)
-            goto memory_fail;
-        if (c->output_mode == H75_OUTPUT_EQUAL_SLOT) {
+        if (h75_output_is_weighted(c->output_mode)) {
+            rio_scan_geometry geom = {.width = c->width,
+                                      .scanned_rows = c->panel_height / 2u,
+                                      .planes = active_bits};
+            size_t cap = c->queue_depth < 3u ? 3u
+                         : (c->queue_depth > RIO_SCAN_MAX_BUFFERS ? RIO_SCAN_MAX_BUFFERS
+                                                                  : c->queue_depth);
+            size_t storage_words = 0;
+            if (!rio_scan_storage_words(geom, cap, &storage_words) ||
+                storage_words > SIZE_MAX / sizeof(uint32_t) - 32u)
+                goto memory_fail;
+            /* 32 trailing words keep software prefetches in allocation even on the last slot. */
+            const size_t storage_bytes = (storage_words + 32u) * sizeof(uint32_t);
+            if (posix_memalign((void **)&r->weighted_storage, RIO_SCAN_ALIGNMENT, storage_bytes))
+                goto memory_fail;
+            memset(r->weighted_storage, 0, storage_bytes);
+            if (!rio_scan_init(&r->weighted_pool, geom, cap, r->weighted_storage, storage_words))
+                goto memory_fail;
+            r->use_weighted_pool = true;
+        } else {
+            d->ring_buf_renderer = spsc_create(
+                c->queue_depth,
+                (size_t)c->width * (c->panel_height / 2) * c->bit_depth * sizeof(uint32_t));
+            if (!d->ring_buf_renderer)
+                goto memory_fail;
             d->accum = calloc((size_t)c->width * c->height * 4, sizeof(int32_t));
             d->quant_errors_lut = calloc(768 * 4, sizeof(uint16_t));
             if (!d->accum || !d->quant_errors_lut)
@@ -328,21 +444,59 @@ static void *sink_main(void *arg) {
             continue;
         size_t ordinal = atomic_load(&r->consumed) & (r->config.queue_depth - 1);
         uint64_t submitted_at = atomic_load(&r->submission_times[ordinal]);
+        bool is_rgb10a2 = atomic_load(&r->slot_rgb10a2[ordinal]);
         uint64_t copy_begin = h75_now_ns();
         pthread_mutex_lock(&r->read_mutex);
         memcpy(r->latest, p, r->bytes);
+        r->latest_rgb10a2 = is_rgb10a2;
         pthread_mutex_unlock(&r->read_mutex);
         atomic_fetch_add(&r->copy_ns, h75_now_ns() - copy_begin);
         if (!r->config.offscreen) {
             h75_error e = {0};
             uint64_t map_begin = h75_now_ns();
-            hub75_error_t s = map_frame(d, p);
+            hub75_error_t s = HUB75_OK;
+            if (r->use_weighted_pool) {
+                while (!atomic_load_explicit(&r->weighted_pool_ready, memory_order_acquire) &&
+                       !atomic_load(&r->stop))
+                    pause_ms();
+                if (!atomic_load(&r->stop)) {
+                    uint32_t *slot = NULL;
+                    for (unsigned wait = 0; wait < 200 && !atomic_load(&r->stop); wait++) {
+                        slot = rio_scan_build_begin(&r->weighted_pool);
+                        if (slot)
+                            break;
+                        pause_ms();
+                    }
+                    if (!slot) {
+                        s = HUB75_ERR_RING_BUFFER_FULL;
+                    } else {
+                        s = is_rgb10a2
+                                ? hub75_display_map_image_to_weighted_scan_order_rgb10a2(
+                                      d, (uint32_t *)p, r->weighted_blank_addresses, slot,
+                                      r->weighted_pool.word_count)
+                                : hub75_display_map_image_to_weighted_scan_order(
+                                      d, p, r->weighted_blank_addresses, slot,
+                                      r->weighted_pool.word_count);
+                        if (s == HUB75_OK) {
+                            if (!rio_scan_build_publish(&r->weighted_pool,
+                                                        ++r->weighted_generation)) {
+                                rio_scan_build_cancel(&r->weighted_pool);
+                            }
+                        } else {
+                            rio_scan_build_cancel(&r->weighted_pool);
+                        }
+                    }
+                }
+            } else {
+                s = is_rgb10a2 ? hub75_display_map_image_to_weighted_bcm_rgb10a2(d, (uint32_t *)p)
+                               : map_frame(d, p);
+            }
             atomic_fetch_add(&r->map_ns, h75_now_ns() - map_begin);
-            if (s == HUB75_OK)
+            if (s == HUB75_OK && !atomic_load(&r->stop))
                 atomic_fetch_add(&r->mapped, 1);
-            else if (s == HUB75_ERR_RING_BUFFER_FULL)
+            else if (s == HUB75_ERR_RING_BUFFER_FULL && !atomic_load(&r->stop))
                 atomic_fetch_add(&r->dropped, 1);
-            else {
+            else if (s != HUB75_OK && s != HUB75_ERR_RING_BUFFER_FULL) {
                 h75_fail(&e, s == HUB75_ERR_OUT_OF_MEMORY ? H75_MEMORY : H75_INVALID,
                          "BCM conversion failed (%d)", s);
                 worker_fail(r, &e);
@@ -389,38 +543,137 @@ static void gpio_blank(h75_runtime *r) {
 static void gpio_weighted_loop(h75_runtime *r, const uint32_t *addresses) {
     h75_weighted_rio scan = {0};
     h75_error error = {0};
-    h75_status status = INJECT(11) ? H75_MEMORY : h75_weighted_rio_init(&scan, r->display, r->gpio_model,
-        r->gpio + RIO5_OFFSET, addresses, &r->stop, false);
-    const uint32_t *held = NULL;
+    h75_gpio_rt_state rt_state = {0};
+    h75_pio_oe pio_oe = {.fd = -1, .sm = -1};
+    bool pio_started = false;
+    h75_status status = INJECT(11) ? H75_MEMORY
+        : h75_weighted_rio_init_direct(&scan, r->display, r->gpio_model,
+                                       r->gpio + RIO5_OFFSET, addresses,
+                                       &r->stop, false, r->weighted_blank_addresses);
     if (status != H75_OK)
         goto failed;
+    h75_weighted_trim_plan trim = {0};
+    status = h75_weighted_compute_trim(r->display, &trim);
+    if (status != H75_OK)
+        goto failed;
+    const bool plane_major =
+        r->display->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    if (r->config.pio_oe) {
+        char pio_msg[512] = {0};
+        status = h75_pio_oe_start(&pio_oe, r->display->width,
+                                  r->display->panel_height / 2u,
+                                  scan.bits, r->display->pwm_lsb_ns,
+                                  plane_major, r->display->video_record,
+                                  pio_msg, sizeof(pio_msg));
+        if (status != H75_OK) {
+            h75_fail(&error, status, "%s",
+                     pio_msg[0] ? pio_msg : "PIO hardware OE startup failed");
+            goto failed_with_error;
+        }
+        pio_started = true;
+        h75_weighted_rio_set_pio_oe(&scan, true);
+        atomic_store(&r->pio_oe_active, true);
+#ifdef H75_TESTING
+        /* RAM GPIO model has no physical pad loopback; report PIN_OE HIGH (blank)
+         * and disable hardware PIN_OE liveness sampling against static RAM. */
+        if (atomic_load(&gpio_model_mock)) {
+            r->gpio[RIO5_OFFSET + 2] = PIN_OE;
+            scan.pio_check_guard_ticks = 0;
+        }
+#endif
+    }
+    h75_gpio_rt_apply(r->config.rt_sched, H75_GPIO_RT_DEFAULT_PRIO, r->config.rt_sched,
+                      r->config.frame_pause_us, trim.est_cycle_us, &rt_state);
+    atomic_store(&r->rt_active, rt_state.rt_enabled);
+    atomic_store(&r->mem_locked, rt_state.mem_locked);
+    atomic_store_explicit(&r->weighted_pool_ready, true, memory_order_release);
     atomic_store(&r->gpio_ready, true);
     while (!atomic_load(&r->stop)) {
-        status = h75_weighted_rio_frame_begin(&scan, r->display->ring_buf_renderer, &held, 20);
-        if (status == H75_TIMEOUT)
+        rio_scan_view view = {0};
+        rio_scan_result res = rio_scan_cycle_begin(&r->weighted_pool, &view);
+        if (res == RIO_SCAN_STOPPED)
+            break;
+        if (res == RIO_SCAN_EMPTY) {
+            pause_ms();
             continue;
-        if (status != H75_OK)
+        }
+        if (res != RIO_SCAN_NEW && res != RIO_SCAN_REPEAT) {
+            status = H75_STATE;
             goto failed;
+        }
         const uint64_t begin = h75_now_ns();
-        status = h75_weighted_rio_cycle(&scan);
+        status = h75_weighted_rio_cycle_prepared(&scan, view.words);
         atomic_fetch_add(&r->scan_ns, h75_now_ns() - begin);
+        rio_scan_cycle_end(&r->weighted_pool);
         if (status == H75_CANCELLED)
             break;
         if (status != H75_OK)
             goto failed;
+        if (pio_started) {
+            const int ferr = atomic_load_explicit(&pio_oe.feeder_errno, memory_order_acquire);
+            if ((scan.pio_desync_detected || ferr) && !atomic_load(&r->stop)) {
+                char resync_msg[512] = {0};
+                gpio_blank(r);
+                h75_status rst = h75_pio_oe_resync(&pio_oe, r->display->width,
+                                                   r->display->panel_height / 2u,
+                                                   scan.bits, r->display->pwm_lsb_ns,
+                                                   plane_major, r->display->video_record,
+                                                   resync_msg, sizeof(resync_msg));
+                atomic_store_explicit(&r->pio_dma_xfers,
+                                      atomic_load_explicit(&pio_oe.dma_xfers, memory_order_relaxed),
+                                      memory_order_relaxed);
+                atomic_store_explicit(&r->pio_dma_underruns,
+                                      atomic_load_explicit(&pio_oe.dma_underruns, memory_order_relaxed),
+                                      memory_order_relaxed);
+                if (rst == H75_OK) {
+                    fprintf(stderr,
+                            "[hub75] notice: PIO OE phase slip/%s detected; resynchronized "
+                            "(count=%llu)\n",
+                            ferr ? "DMA error" : "underrun",
+                            (unsigned long long)atomic_load_explicit(&pio_oe.resyncs,
+                                                                     memory_order_relaxed));
+                    scan.pio_desync_detected = false;
+                    continue;
+                }
+                fprintf(stderr,
+                        "[hub75] warning: PIO OE resync failed (%s); falling back to RIO-SW OE\n",
+                        resync_msg[0] ? resync_msg : "PIO error");
+                h75_weighted_rio_set_pio_oe(&scan, false);
+                scan.pio_desync_detected = false;
+                pio_started = false;
+                atomic_store(&r->pio_oe_active, false);
+                continue;
+            }
+            atomic_store_explicit(&r->pio_dma_xfers,
+                                  atomic_load_explicit(&pio_oe.dma_xfers, memory_order_relaxed),
+                                  memory_order_relaxed);
+            atomic_store_explicit(&r->pio_dma_underruns,
+                                  atomic_load_explicit(&pio_oe.dma_underruns, memory_order_relaxed),
+                                  memory_order_relaxed);
+        }
         atomic_fetch_add(&r->scanned, 1);
+        if (r->config.frame_pause_us && !atomic_load(&r->stop))
+            h75_gpio_blank_pause(r->config.frame_pause_us);
     }
     goto done;
 failed:
     h75_fail(&error, status, "weighted RIO scanner failed (%d)", status);
+failed_with_error:
     worker_fail(r, &error);
     h75_runtime_request_stop(r);
 done:
-    /* Blank BEFORE returning a held slot or freeing the staging buffer. */
+    /* Blank RIO first, then restore PIN_OE mux from PIO and drain PIO DMA. */
     gpio_blank(r);
+    if (pio_started) {
+        h75_pio_oe_stop(&pio_oe);
+        atomic_store_explicit(&r->pio_dma_xfers,
+                              atomic_load_explicit(&pio_oe.dma_xfers, memory_order_relaxed),
+                              memory_order_relaxed);
+        atomic_store_explicit(&r->pio_dma_underruns,
+                              atomic_load_explicit(&pio_oe.dma_underruns, memory_order_relaxed),
+                              memory_order_relaxed);
+    }
     h75_weighted_rio_destroy(&scan);
-    if (held)
-        spsc_pop_ptr_commit(r->display->ring_buf_renderer);
 }
 
 static void *gpio_main(void *arg) {
@@ -693,6 +946,8 @@ void h75_runtime_request_stop(h75_runtime *r) {
     if (!r)
         return;
     atomic_store(&r->stop, true);
+    if (r->use_weighted_pool)
+        rio_scan_request_stop(&r->weighted_pool);
     h75_state state = atomic_load(&r->state);
     while ((state == H75_CREATED || state == H75_RUNNING) &&
            !atomic_compare_exchange_weak(&r->state, &state, H75_STOPPING)) {
@@ -746,6 +1001,8 @@ static h75_status join_content(h75_runtime *r, int timeout, uint64_t begin, h75_
     r->content = NULL;
     free(r->path);
     r->path = NULL;
+    free(r->shader_path);
+    r->shader_path = NULL;
     pthread_mutex_unlock(&r->mutex);
     return H75_OK;
 }
@@ -831,6 +1088,7 @@ void h75_runtime_destroy(h75_runtime *r) {
         free(r->display->quant_errors_lut);
         free(r->display);
     }
+    free(r->weighted_storage);
     free(r->latest);
     pthread_mutex_destroy(&r->mutex);
     pthread_mutex_destroy(&r->join_mutex);
@@ -871,6 +1129,7 @@ static h75_status acquire(h75_runtime *r, int timeout, bool native, h75_error *e
         void *p = spsc_push_ptr_begin(r->display->ring_buf_mapper, slice);
         if (p) {
             r->leased = true;
+            r->leased_rgb10a2 = false;
             r->frame_owner = pthread_self();
             r->display->frame_buffer.data = p;
             r->display->image = p;
@@ -906,11 +1165,13 @@ static h75_status finish(h75_runtime *r, bool submit, h75_error *e) {
         if (submit) {
             size_t ordinal = atomic_load(&r->submitted) & (r->config.queue_depth - 1);
             atomic_store(&r->submission_times[ordinal], h75_now_ns());
+            atomic_store(&r->slot_rgb10a2[ordinal], r->leased_rgb10a2);
             spsc_push_ptr_commit(r->display->ring_buf_mapper);
             atomic_fetch_add(&r->submitted, 1);
         } else
             spsc_push_ptr_cancel(r->display->ring_buf_mapper);
         r->leased = false;
+        r->leased_rgb10a2 = false;
         r->display->frame_buffer.data = NULL;
         r->display->image = NULL;
     }
@@ -949,6 +1210,77 @@ h75_status h75_frame_upload(h75_runtime *r, const void *data, size_t size, uint3
         s = h75_copy_rgba(&r->display->frame_buffer, data, size, pitch, channels, e);
         atomic_fetch_add(&r->render_ns, h75_now_ns() - begin);
     }
+    pthread_mutex_unlock(&r->mutex);
+    return s;
+}
+h75_status h75_runtime_upload_frame(h75_runtime *r, const void *data, size_t size, uint32_t pitch,
+                                    int channels, int timeout_ms, h75_error *e) {
+    if (!r)
+        return h75_fail(e, H75_INVALID, "null runtime");
+    if (timeout_ms < -1)
+        return h75_fail(e, H75_INVALID, "invalid timeout");
+    uint64_t begin = h75_now_ns();
+    h75_status s = lock_deadline(&r->mutex, timeout_ms, begin, e);
+    if (s)
+        return s;
+    if (r->state != H75_RUNNING || atomic_load(&r->stop)) {
+        s = h75_fail(e, H75_STATE, "display is not running");
+        goto done;
+    }
+    if (r->leased || r->content_started) {
+        s = h75_fail(e, H75_BUSY, "a frame or native content producer is already active");
+        goto done;
+    }
+    const uint32_t w = r->config.width, h = r->config.height;
+    if (!data || !w || !h || (channels != 3 && channels != 4) ||
+        pitch < (uint64_t)w * (unsigned)channels ||
+        (uint64_t)(h - 1) * pitch + (uint64_t)w * (unsigned)channels > size) {
+        s = h75_fail(e, H75_INVALID, "buffer shape/length/pitch does not match destination");
+        goto done;
+    }
+    void *p = NULL;
+    for (;;) {
+        if (atomic_load(&r->stop)) {
+            s = h75_fail(e, H75_CANCELLED, "frame acquisition cancelled");
+            break;
+        }
+        int slice = timeout_ms == 0 ? 0 : 10;
+        if (timeout_ms > 0) {
+            uint64_t elapsed = (h75_now_ns() - begin) / 1000000u;
+            if (elapsed >= (uint64_t)timeout_ms) {
+                s = h75_fail(e, H75_TIMEOUT, "frame queue full");
+                break;
+            }
+            if ((uint64_t)slice > (uint64_t)timeout_ms - elapsed)
+                slice = (int)((uint64_t)timeout_ms - elapsed);
+        }
+        p = spsc_push_ptr_begin(r->display->ring_buf_mapper, slice);
+        if (p)
+            break;
+        if (timeout_ms == 0) {
+            s = h75_fail(e, H75_TIMEOUT, "frame queue full");
+            break;
+        }
+    }
+    atomic_fetch_add(&r->queue_wait_ns, h75_now_ns() - begin);
+    if (!p)
+        goto done;
+    /* Skip full-frame memset: h75_copy_rgba overwrites every destination pixel. */
+    image_buffer_t dst = r->display->frame_buffer;
+    dst.data = p;
+    uint64_t copy_begin = h75_now_ns();
+    s = h75_copy_rgba(&dst, data, size, pitch, channels, e);
+    atomic_fetch_add(&r->render_ns, h75_now_ns() - copy_begin);
+    if (s) {
+        spsc_push_ptr_cancel(r->display->ring_buf_mapper);
+    } else {
+        size_t ordinal = atomic_load(&r->submitted) & (r->config.queue_depth - 1);
+        atomic_store(&r->submission_times[ordinal], h75_now_ns());
+        atomic_store(&r->slot_rgb10a2[ordinal], false);
+        spsc_push_ptr_commit(r->display->ring_buf_mapper);
+        atomic_fetch_add(&r->submitted, 1);
+    }
+done:
     pthread_mutex_unlock(&r->mutex);
     return s;
 }
@@ -998,11 +1330,27 @@ h75_status h75_runtime_try_draw(h75_runtime *r, h75_resource *list, float time, 
         h75_frame_cancel(r, NULL);
     return s;
 }
+static void unpack_rgb10a2_to_rgba8(const uint32_t *src, uint8_t *dst, size_t pixels) {
+    for (size_t i = 0; i < pixels; i++) {
+        const uint32_t px = src[i];
+        const uint32_t r = px & 0x3FFu;
+        const uint32_t g = (px >> 10) & 0x3FFu;
+        const uint32_t b = (px >> 20) & 0x3FFu;
+        const uint32_t a = (px >> 30) & 0x3u;
+        dst[i * 4 + 0] = (uint8_t)((r * 255u + 511u) / 1023u);
+        dst[i * 4 + 1] = (uint8_t)((g * 255u + 511u) / 1023u);
+        dst[i * 4 + 2] = (uint8_t)((b * 255u + 511u) / 1023u);
+        dst[i * 4 + 3] = (uint8_t)(a * 85u);
+    }
+}
 h75_status h75_runtime_read(h75_runtime *r, void *rgba, size_t size, h75_error *e) {
     if (!r || !rgba || size != r->bytes)
         return h75_fail(e, H75_INVALID, "readback size mismatch");
     pthread_mutex_lock(&r->read_mutex);
-    memcpy(rgba, r->latest, size);
+    if (r->latest_rgb10a2)
+        unpack_rgb10a2_to_rgba8((const uint32_t *)r->latest, (uint8_t *)rgba, r->bytes / 4u);
+    else
+        memcpy(rgba, r->latest, size);
     pthread_mutex_unlock(&r->read_mutex);
     return H75_OK;
 }
@@ -1047,7 +1395,13 @@ void h75_runtime_stats(h75_runtime *r, h75_stats *out) {
                                                                                    : r->state,
                        .playing = r->content_started && !atomic_load(&r->content_done),
                        .paused = atomic_load(&r->paused),
-                       .ready = atomic_load(&r->init_done)};
+                       .ready = atomic_load(&r->init_done),
+                       .rt_active = atomic_load(&r->rt_active),
+                       .mem_locked = atomic_load(&r->mem_locked),
+                       .pio_oe_active = atomic_load(&r->pio_oe_active),
+                       .active_pwm_bits = atomic_load(&r->active_pwm_bits),
+                       .pio_dma_xfers = atomic_load(&r->pio_dma_xfers),
+                       .pio_dma_underruns = atomic_load(&r->pio_dma_underruns)};
     pthread_mutex_unlock(&r->mutex);
 }
 static uint64_t pace(h75_runtime *r, uint64_t deadline) {
@@ -1089,9 +1443,13 @@ static void *content_main(void *arg) {
     h75_media *media = NULL;
     h75_status s = H75_OK;
     uint64_t start = h75_now_ns(), previous = start, index = 0;
+    const bool want_rgb10a2 = (!r->video || r->shader_path != NULL) && !r->config.offscreen &&
+                              h75_output_is_weighted(r->config.output_mode) && (r->content == NULL);
     if (r->path)
-        s = h75_media_open(&media, r->path, r->video, r->config.width, r->config.height,
-                           r->config.video_preserve_aspect, r->shader_fxaa, &r->content_stop, &e);
+        s = h75_media_open(&media, r->path, r->shader_path, r->video, r->config.width,
+                           r->config.height, r->config.video_preserve_aspect, r->shader_fxaa,
+                           want_rgb10a2, &r->content_stop, &e);
+    bool media_rgb10a2 = !s && media && h75_media_is_rgb10a2 && h75_media_is_rgb10a2(media);
     start = previous = h75_now_ns();
     if (s && !atomic_load(&r->stop) && !atomic_load(&r->content_stop))
         worker_fail(r, &e);
@@ -1119,19 +1477,28 @@ static void *content_main(void *arg) {
             if (result == 1) {
                 h75_frame_cancel(r, NULL);
                 if (r->loop && !atomic_load(&r->content_stop)) {
-                    uint64_t deadline;
-                    if (!presentation_deadline(start, pts, r->time_scale, &deadline, &e)) {
-                        s = e.code;
-                        break;
+                    if (!r->shader_path || index == 0) {
+                        uint64_t deadline;
+                        if (!presentation_deadline(start, pts, r->time_scale, &deadline, &e)) {
+                            s = e.code;
+                            break;
+                        }
+                        pace(r, deadline);
+                        if (atomic_load(&r->stop) || atomic_load(&r->content_stop))
+                            break;
                     }
-                    pace(r, deadline);
-                    if (atomic_load(&r->stop) || atomic_load(&r->content_stop))
-                        break;
-                    h75_media_close(media);
-                    media = NULL;
-                    s = h75_media_open(&media, r->path, r->video, r->config.width, r->config.height,
-                                       r->config.video_preserve_aspect, r->shader_fxaa,
-                                       &r->content_stop, &e);
+                    if (h75_media_rewind) {
+                        s = h75_media_rewind(media, &e);
+                    } else {
+                        h75_media_close(media);
+                        media = NULL;
+                        s = h75_media_open(&media, r->path, r->shader_path, r->video,
+                                           r->config.width, r->config.height,
+                                           r->config.video_preserve_aspect, r->shader_fxaa,
+                                           want_rgb10a2, &r->content_stop, &e);
+                        media_rgb10a2 =
+                            !s && media && h75_media_is_rgb10a2 && h75_media_is_rgb10a2(media);
+                    }
                     start = previous = h75_now_ns();
                     index = 0;
                     continue;
@@ -1140,6 +1507,8 @@ static void *content_main(void *arg) {
             }
             if (result < 0)
                 s = e.code ? e.code : H75_IO;
+            else if (media_rgb10a2)
+                r->leased_rgb10a2 = true;
         }
         if (!s && r->content)
             s = h75_frame_draw(r, r->content, time, &e);
@@ -1149,7 +1518,7 @@ static void *content_main(void *arg) {
             break;
         }
         /* Video timestamps govern presentation, not decoder throughput. */
-        if (r->video && pts >= 0) {
+        if (r->video && !r->shader_path && pts >= 0) {
             uint64_t deadline;
             if (!presentation_deadline(start, pts, r->time_scale, &deadline, &e)) {
                 s = e.code;
@@ -1164,7 +1533,7 @@ static void *content_main(void *arg) {
         if (s)
             break;
         index++;
-        if (!r->video) {
+        if (!r->video || r->shader_path) {
             uint64_t duration = pace(r, start + index * 1000000000u / r->config.fps);
             start += duration;
             previous += duration;
@@ -1186,8 +1555,9 @@ static void *content_main(void *arg) {
     atomic_store(&r->content_done, true);
     return NULL;
 }
-static h75_status play(h75_runtime *r, h75_resource *list, const char *path, bool video, bool loop,
-                       float scale, bool fxaa, h75_error *e) {
+static h75_status play(h75_runtime *r, h75_resource *list, const char *path,
+                       const char *shader_path, bool video, bool loop, float scale, bool fxaa,
+                       h75_error *e) {
     if (!isfinite(scale) || scale < 0.001f || scale > 100)
         return h75_fail(e, H75_INVALID, "time scale must be finite and in [0.001,100]");
     if (!r)
@@ -1208,7 +1578,7 @@ static h75_status play(h75_runtime *r, h75_resource *list, const char *path, boo
         s = h75_fail(e, H75_INVALID, "expected retained draw list");
         goto done;
     }
-    if (path && !h75_media_open) {
+    if ((path || shader_path) && !h75_media_open) {
         s = h75_fail(e, H75_UNSUPPORTED,
                      "GPU/video support was not compiled into this installation");
         goto done;
@@ -1217,6 +1587,15 @@ static h75_status play(h75_runtime *r, h75_resource *list, const char *path, boo
         r->path = strdup(path);
         if (!r->path) {
             s = h75_fail(e, H75_MEMORY, "copying media path");
+            goto done;
+        }
+    }
+    if (shader_path) {
+        r->shader_path = strdup(shader_path);
+        if (!r->shader_path) {
+            free(r->path);
+            r->path = NULL;
+            s = h75_fail(e, H75_MEMORY, "copying shader path");
             goto done;
         }
     }
@@ -1238,6 +1617,8 @@ static h75_status play(h75_runtime *r, h75_resource *list, const char *path, boo
         r->content = NULL;
         free(r->path);
         r->path = NULL;
+        free(r->shader_path);
+        r->shader_path = NULL;
         atomic_store(&r->content_done, true);
         s = h75_fail(e, H75_IO, "starting content producer");
         goto done;
@@ -1251,19 +1632,28 @@ done:
 h75_status h75_runtime_play(h75_runtime *r, h75_resource *list, h75_error *e) {
     if (!list)
         return h75_fail(e, H75_INVALID, "null retained draw list");
-    return play(r, list, NULL, false, false, 1, false, e);
+    return play(r, list, NULL, NULL, false, false, 1, false, e);
 }
 h75_status h75_runtime_play_file(h75_runtime *r, const char *path, bool video, bool loop,
                                  float scale, h75_resource *overlay, h75_error *e) {
     if (!path || !path[0])
         return h75_fail(e, H75_INVALID, "empty media path");
-    return play(r, overlay, path, video, loop, scale, false, e);
+    return play(r, overlay, path, NULL, video, loop, scale, false, e);
 }
 h75_status h75_runtime_play_shader(h75_runtime *r, const char *path, float scale, bool fxaa,
                                    h75_resource *overlay, h75_error *e) {
     if (!path || !path[0])
         return h75_fail(e, H75_INVALID, "empty shader path");
-    return play(r, overlay, path, false, false, scale, fxaa, e);
+    return play(r, overlay, path, NULL, false, false, scale, fxaa, e);
+}
+h75_status h75_runtime_play_video_shader(h75_runtime *r, const char *video_path,
+                                         const char *shader_path, bool loop, float scale,
+                                         bool fxaa, h75_resource *overlay, h75_error *e) {
+    if (!video_path || !video_path[0])
+        return h75_fail(e, H75_INVALID, "empty video path");
+    if (!shader_path || !shader_path[0])
+        return h75_fail(e, H75_INVALID, "empty shader path");
+    return play(r, overlay, video_path, shader_path, true, loop, scale, fxaa, e);
 }
 h75_status h75_runtime_content_ready(h75_runtime *r, int timeout, h75_error *e) {
     if (!r)

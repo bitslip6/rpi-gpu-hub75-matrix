@@ -5,6 +5,8 @@
 #include <string.h>
 #include "hub75_runtime.h"
 
+extern uint8_t math_norm_q8(float x);
+
 typedef struct {
     PyObject *resource_type, *runtime_type;
     PyObject *error, *state_error, *busy_error, *unsupported_error;
@@ -90,6 +92,33 @@ static int uint32_arg(PyObject *o, uint32_t *out) {
         return 0;
     }
     *out = (uint32_t)n;
+    return 1;
+}
+static int int_range_arg(PyObject *o, long long lo, long long hi, long long *out) {
+    PyObject *i = PyNumber_Index(o);
+    if (!i)
+        return 0;
+    long long n = PyLong_AsLongLong(i);
+    Py_DECREF(i);
+    if (PyErr_Occurred())
+        return 0;
+    if (n < lo || n > hi) {
+        PyErr_Format(PyExc_ValueError, "integer out of range [%lld, %lld]", lo, hi);
+        return 0;
+    }
+    *out = n;
+    return 1;
+}
+static int path_arg(PyObject *arg, const char **out) {
+    Py_ssize_t size;
+    const char *path = PyUnicode_AsUTF8AndSize(arg, &size);
+    if (!path)
+        return 0;
+    if (strlen(path) != (size_t)size) {
+        PyErr_SetString(PyExc_ValueError, "embedded NUL in path");
+        return 0;
+    }
+    *out = path;
     return 1;
 }
 static int floats(PyObject *o, float *out, size_t min, size_t max, size_t *n) {
@@ -329,6 +358,53 @@ static PyObject *resource_text(Resource *r, PyObject *arg) {
         return raise_native(state((PyObject *)r), s, &e);
     Py_RETURN_NONE;
 }
+static PyObject *resource_get_text(Resource *r, PyObject *ignored) {
+    (void)ignored;
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s = H75_OK;
+    size_t cap = 256;
+    char *buf = PyMem_Malloc(cap);
+    if (!buf) {
+        h75_resource_release(p);
+        return PyErr_NoMemory();
+    }
+    size_t need = cap;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        need = cap;
+        Py_BEGIN_ALLOW_THREADS
+            s = h75_text_get_string(p, buf, &need, &e);
+        Py_END_ALLOW_THREADS
+        if (s == H75_OK)
+            break;
+        if (s == H75_INVALID && need > cap && need <= 65536) {
+            char *grown = PyMem_Realloc(buf, need);
+            if (!grown) {
+                PyMem_Free(buf);
+                h75_resource_release(p);
+                return PyErr_NoMemory();
+            }
+            buf = grown;
+            cap = need;
+            continue;
+        }
+        break;
+    }
+    Py_BEGIN_ALLOW_THREADS
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s) {
+        PyMem_Free(buf);
+        return raise_native(st, s, &e);
+    }
+    PyObject *out = PyUnicode_FromStringAndSize(buf, (Py_ssize_t)(need ? need - 1 : 0));
+    PyMem_Free(buf);
+    return out;
+}
 static PyObject *resource_add(Resource *r, PyObject *args) {
     PyObject *mesh, *transform, *velocity;
     float v[3];
@@ -404,6 +480,307 @@ static PyObject *resource_light_set(Resource *r, PyObject *args) {
     h75_status s;
     Py_BEGIN_ALLOW_THREADS
         s = h75_scene_light_set(p, (uint16_t)id, name, v, n, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *resource_light_get(Resource *r, PyObject *args) {
+    PyObject *index;
+    const char *name;
+    uint32_t id;
+    if (!PyArg_ParseTuple(args, "Os", &index, &name) || !uint32_arg(index, &id))
+        return NULL;
+    if (id >= UINT16_MAX) {
+        PyErr_SetString(PyExc_ValueError, "light id out of range");
+        return NULL;
+    }
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    float v[16];
+    size_t n = 16;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_scene_light_get(p, (uint16_t)id, name, v, &n, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    if (n == 1)
+        return PyFloat_FromDouble(v[0]);
+    PyObject *tuple = PyTuple_New((Py_ssize_t)n);
+    if (!tuple)
+        return NULL;
+    for (size_t i = 0; i < n; i++) {
+        PyObject *f = PyFloat_FromDouble(v[i]);
+        if (!f) {
+            Py_DECREF(tuple);
+            return NULL;
+        }
+        PyTuple_SET_ITEM(tuple, (Py_ssize_t)i, f);
+    }
+    return tuple;
+}
+static PyObject *resource_light_set_pose(Resource *r, PyObject *args) {
+    PyObject *index, *pos_obj, *look_obj;
+    uint32_t id;
+    float pos[3], look[3];
+    size_t n;
+    if (!PyArg_ParseTuple(args, "OOO", &index, &pos_obj, &look_obj) || !uint32_arg(index, &id) ||
+        !floats(pos_obj, pos, 3, 3, &n) || !floats(look_obj, look, 3, 3, &n))
+        return NULL;
+    if (id >= UINT16_MAX) {
+        PyErr_SetString(PyExc_ValueError, "light id out of range");
+        return NULL;
+    }
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_scene_light_set_pose(p, (uint16_t)id, (vec3){pos[0], pos[1], pos[2]},
+                                     (vec3){look[0], look[1], look[2]}, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *resource_instance_set_velocity(Resource *r, PyObject *args) {
+    PyObject *index, *vel_obj;
+    uint32_t id;
+    float v[3];
+    size_t n;
+    if (!PyArg_ParseTuple(args, "OO", &index, &vel_obj) || !uint32_arg(index, &id) ||
+        !floats(vel_obj, v, 3, 3, &n))
+        return NULL;
+    if (id >= UINT16_MAX) {
+        PyErr_SetString(PyExc_ValueError, "instance id out of range");
+        return NULL;
+    }
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_scene_instance_set_velocity(p, (uint16_t)id, (vec3){v[0], v[1], v[2]}, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *resource_instance_get_velocity(Resource *r, PyObject *arg) {
+    uint32_t id;
+    if (!uint32_arg(arg, &id))
+        return NULL;
+    if (id >= UINT16_MAX) {
+        PyErr_SetString(PyExc_ValueError, "instance id out of range");
+        return NULL;
+    }
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    vec3 out = {0};
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_scene_instance_get_velocity(p, (uint16_t)id, &out, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    return Py_BuildValue("(ddd)", (double)out.x, (double)out.y, (double)out.z);
+}
+static PyObject *resource_debug_checker(Resource *r, PyObject *args) {
+    int enabled;
+    PyObject *tile_obj, *col_obj;
+    float strength;
+    uint32_t tile;
+    RGBA rgba;
+    if (!PyArg_ParseTuple(args, "pOfO", &enabled, &tile_obj, &strength, &col_obj) ||
+        !uint32_arg(tile_obj, &tile) || !color(col_obj, &rgba, 3))
+        return NULL;
+    if (tile > 255) {
+        PyErr_SetString(PyExc_ValueError, "tile_px must be 0..255");
+        return NULL;
+    }
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_scene_set_debug_checker(p, enabled != 0, (uint8_t)tile, strength,
+                                        (RGB){rgba.r, rgba.g, rgba.b}, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *resource_debug_shadow_vis(Resource *r, PyObject *args) {
+    int enabled;
+    PyObject *light_obj, *lit_obj, *shadow_obj;
+    float strength;
+    uint32_t light_idx;
+    RGBA lit, shadow;
+    if (!PyArg_ParseTuple(args, "pOfOO", &enabled, &light_obj, &strength, &lit_obj, &shadow_obj) ||
+        !uint32_arg(light_obj, &light_idx) || !color(lit_obj, &lit, 3) ||
+        !color(shadow_obj, &shadow, 3))
+        return NULL;
+    if (light_idx > 255) {
+        PyErr_SetString(PyExc_ValueError, "light_index must be 0..255");
+        return NULL;
+    }
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_scene_set_debug_shadow_vis(p, enabled != 0, (uint8_t)light_idx, strength,
+                                           (RGB){lit.r, lit.g, lit.b},
+                                           (RGB){shadow.r, shadow.g, shadow.b}, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *resource_dump_shadowmap(Resource *r, PyObject *args) {
+    PyObject *index_obj, *path_obj;
+    uint32_t id;
+    const char *path;
+    if (!PyArg_ParseTuple(args, "OO", &index_obj, &path_obj) || !uint32_arg(index_obj, &id) ||
+        !path_arg(path_obj, &path))
+        return NULL;
+    if (id >= UINT16_MAX) {
+        PyErr_SetString(PyExc_ValueError, "light id out of range");
+        return NULL;
+    }
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_scene_dump_shadowmap_png(p, (uint16_t)id, path, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(st, s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *resource_mesh_colors(Resource *r, PyObject *arg) {
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    uint8_t *buf = NULL;
+    size_t count = 0;
+    if (PyObject_CheckBuffer(arg)) {
+        Py_buffer view = {0};
+        if (PyObject_GetBuffer(arg, &view, PyBUF_FORMAT | PyBUF_STRIDES | PyBUF_ND) < 0)
+            return NULL;
+        bool ok = view.itemsize == 1 && view.format && !strcmp(view.format, "B") &&
+                  PyBuffer_IsContiguous(&view, 'C') && (view.len % 3 == 0) &&
+                  (view.ndim == 1 || (view.ndim == 2 && view.shape[1] == 3));
+        for (int i = 0; ok && i < view.ndim; i++)
+            if (view.strides && view.strides[i] <= 0)
+                ok = false;
+        if (!ok || view.len / 3 > 65535) {
+            PyBuffer_Release(&view);
+            PyErr_SetString(PyExc_ValueError,
+                            "expected contiguous uint8 Nx3 buffer or sequence of (r, g, b) tuples");
+            return NULL;
+        }
+        count = (size_t)view.len / 3;
+        buf = PyMem_Malloc(count ? count * 3 : 1);
+        if (!buf) {
+            PyBuffer_Release(&view);
+            return PyErr_NoMemory();
+        }
+        if (view.len)
+            memcpy(buf, view.buf, (size_t)view.len);
+        PyBuffer_Release(&view);
+    } else {
+        if (PyUnicode_Check(arg)) {
+            PyErr_SetString(PyExc_TypeError, "expected uint8 buffer or sequence of RGB tuples");
+            return NULL;
+        }
+        PyObject *seq = PySequence_Fast(arg, "expected uint8 buffer or sequence of RGB tuples");
+        if (!seq)
+            return NULL;
+        Py_ssize_t n = PySequence_Fast_GET_SIZE(seq);
+        if (n > 65535) {
+            Py_DECREF(seq);
+            PyErr_SetString(PyExc_ValueError, "too many mesh colors");
+            return NULL;
+        }
+        count = (size_t)n;
+        buf = PyMem_Malloc(count ? count * 3 : 1);
+        if (!buf) {
+            Py_DECREF(seq);
+            return PyErr_NoMemory();
+        }
+        for (Py_ssize_t i = 0; i < n; i++) {
+            RGBA rgba;
+            if (!color(PySequence_Fast_GET_ITEM(seq, i), &rgba, 3)) {
+                PyMem_Free(buf);
+                Py_DECREF(seq);
+                return NULL;
+            }
+            buf[i * 3] = rgba.r;
+            buf[i * 3 + 1] = rgba.g;
+            buf[i * 3 + 2] = rgba.b;
+        }
+        Py_DECREF(seq);
+    }
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_mesh_set_colors(p, buf, count, &e);
+        h75_resource_release(p);
+    Py_END_ALLOW_THREADS
+    PyMem_Free(buf);
+    if (s)
+        return raise_native(st, s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *resource_save_png(Resource *r, PyObject *arg) {
+    const char *path;
+    if (!path_arg(arg, &path))
+        return NULL;
+    module_state *st = state((PyObject *)r);
+    h75_resource *p = resource_ptr((PyObject *)r, st);
+    if (!p)
+        return NULL;
+    h75_resource_retain(p);
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_image_save_png(p, path, &e);
         h75_resource_release(p);
     Py_END_ALLOW_THREADS
     if (s)
@@ -607,11 +984,21 @@ static PyMethodDef resource_methods[] = {
     {"get", (PyCFunction)resource_get, METH_O, NULL},
     {"append", (PyCFunction)resource_append, METH_O, NULL},
     {"text", (PyCFunction)resource_text, METH_O, NULL},
+    {"get_text", (PyCFunction)resource_get_text, METH_NOARGS, NULL},
     {"add", (PyCFunction)resource_add, METH_VARARGS, NULL},
     {"light", (PyCFunction)resource_light, METH_VARARGS, NULL},
     {"light_set", (PyCFunction)resource_light_set, METH_VARARGS, NULL},
+    {"light_get", (PyCFunction)resource_light_get, METH_VARARGS, NULL},
+    {"light_set_pose", (PyCFunction)resource_light_set_pose, METH_VARARGS, NULL},
+    {"instance_set_velocity", (PyCFunction)resource_instance_set_velocity, METH_VARARGS, NULL},
+    {"instance_get_velocity", (PyCFunction)resource_instance_get_velocity, METH_O, NULL},
+    {"debug_checker", (PyCFunction)resource_debug_checker, METH_VARARGS, NULL},
+    {"debug_shadow_vis", (PyCFunction)resource_debug_shadow_vis, METH_VARARGS, NULL},
+    {"dump_shadowmap", (PyCFunction)resource_dump_shadowmap, METH_VARARGS, NULL},
+    {"mesh_colors", (PyCFunction)resource_mesh_colors, METH_O, NULL},
     {"upload", (PyCFunction)resource_upload, METH_VARARGS, NULL},
     {"tobytes", (PyCFunction)resource_bytes, METH_NOARGS, NULL},
+    {"save_png", (PyCFunction)resource_save_png, METH_O, NULL},
     {"transforms", (PyCFunction)resource_transforms, METH_O, NULL},
     {"geometry", (PyCFunction)resource_geometry, METH_VARARGS, NULL},
     {"reset", (PyCFunction)resource_reset, METH_NOARGS, NULL},
@@ -631,6 +1018,7 @@ static int parse_config(PyObject *dict, h75_config *c) {
         return 0;
     }
     h75_config_default(c);
+    size_t n_scales = 0, n_offsets = 0, n_types = 0;
     PyObject *key, *val;
     Py_ssize_t pos = 0;
     while (PyDict_Next(dict, &pos, &key, &val)) {
@@ -649,7 +1037,7 @@ static int parse_config(PyObject *dict, h75_config *c) {
         U(panel_height)
         U(ports)
         U(chains)
-        U(output_mode) U(pwm_bits) U(pwm_lsb_ns) U(color_curve)
+        U(output_mode) U(pwm_bits) U(pwm_lsb_ns) U(color_curve) U(frame_pause_us)
         U(bit_depth) U(fps) U(brightness) U(queue_depth) U(panel_order) U(mapping) U(tone_mapping)
 #undef U
 #define F(name)                                                                                    \
@@ -671,10 +1059,147 @@ static int parse_config(PyObject *dict, h75_config *c) {
         c->name = val == Py_True;                                                                  \
         continue;                                                                                  \
     }
-                B(offscreen) B(quant_dither) B(jitter) B(video_preserve_aspect)
+                B(offscreen) B(quant_dither) B(jitter) B(video_preserve_aspect) B(rt_sched) B(pio_oe) B(video_record) B(auto_trim_dark)
 #undef B
+        if (!strcmp(k, "panel_scales")) {
+            if (PyUnicode_Check(val) || PyBytes_Check(val)) {
+                PyErr_SetString(PyExc_TypeError, "panel_scales must be a sequence of (r, g, b) floats");
+                return 0;
+            }
+            PyObject *seq = PySequence_Fast(val, "panel_scales must be a sequence of (r, g, b) floats");
+            if (!seq)
+                return 0;
+            Py_ssize_t count = PySequence_Fast_GET_SIZE(seq);
+            if (count > MAX_PANEL_TYPES) {
+                Py_DECREF(seq);
+                PyErr_Format(PyExc_ValueError, "panel_scales supports at most %d panel types",
+                             MAX_PANEL_TYPES);
+                return 0;
+            }
+            for (Py_ssize_t i = 0; i < count; i++) {
+                float rgb[3];
+                size_t n = 0;
+                if (!floats(PySequence_Fast_GET_ITEM(seq, i), rgb, 3, 3, &n)) {
+                    Py_DECREF(seq);
+                    return 0;
+                }
+                for (int ch = 0; ch < 3; ch++) {
+                    if (!isfinite(rgb[ch]) || rgb[ch] < 0.0f || rgb[ch] > 1.0f) {
+                        Py_DECREF(seq);
+                        PyErr_SetString(PyExc_ValueError, "panel_scales channels must be in [0, 1]");
+                        return 0;
+                    }
+                }
+                c->panel_scale[i] = (panel_rgb_scale){.red_q8 = math_norm_q8(rgb[0]),
+                                                      .green_q8 = math_norm_q8(rgb[1]),
+                                                      .blue_q8 = math_norm_q8(rgb[2])};
+            }
+            n_scales = (size_t)count;
+            Py_DECREF(seq);
+            continue;
+        }
+        if (!strcmp(k, "panel_offsets")) {
+            if (PyUnicode_Check(val) || PyBytes_Check(val)) {
+                PyErr_SetString(PyExc_TypeError, "panel_offsets must be a sequence of (r, g, b) ints");
+                return 0;
+            }
+            PyObject *seq = PySequence_Fast(val, "panel_offsets must be a sequence of (r, g, b) ints");
+            if (!seq)
+                return 0;
+            Py_ssize_t count = PySequence_Fast_GET_SIZE(seq);
+            if (count > MAX_PANEL_TYPES) {
+                Py_DECREF(seq);
+                PyErr_Format(PyExc_ValueError, "panel_offsets supports at most %d panel types",
+                             MAX_PANEL_TYPES);
+                return 0;
+            }
+            for (Py_ssize_t i = 0; i < count; i++) {
+                PyObject *item = PySequence_Fast_GET_ITEM(seq, i);
+                if (PyUnicode_Check(item) || PyBytes_Check(item)) {
+                    Py_DECREF(seq);
+                    PyErr_SetString(PyExc_TypeError, "panel offset must be an (r, g, b) int triple");
+                    return 0;
+                }
+                PyObject *triple = PySequence_Fast(item, "panel offset must be an (r, g, b) int triple");
+                if (!triple) {
+                    Py_DECREF(seq);
+                    return 0;
+                }
+                if (PySequence_Fast_GET_SIZE(triple) != 3) {
+                    Py_DECREF(triple);
+                    Py_DECREF(seq);
+                    PyErr_SetString(PyExc_ValueError, "panel offset must have 3 integer channels");
+                    return 0;
+                }
+                long long ch[3];
+                for (int j = 0; j < 3; j++) {
+                    if (!int_range_arg(PySequence_Fast_GET_ITEM(triple, j), -127, 127, &ch[j])) {
+                        Py_DECREF(triple);
+                        Py_DECREF(seq);
+                        return 0;
+                    }
+                }
+                Py_DECREF(triple);
+                c->panel_offset[i] = (panel_rgb_offset){.red_q8 = (int8_t)ch[0],
+                                                        .green_q8 = (int8_t)ch[1],
+                                                        .blue_q8 = (int8_t)ch[2]};
+            }
+            n_offsets = (size_t)count;
+            Py_DECREF(seq);
+            continue;
+        }
+        if (!strcmp(k, "panel_types")) {
+            if (PyUnicode_Check(val) || PyBytes_Check(val)) {
+                PyErr_SetString(PyExc_TypeError, "panel_types must be a sequence of ints");
+                return 0;
+            }
+            PyObject *seq = PySequence_Fast(val, "panel_types must be a sequence of ints");
+            if (!seq)
+                return 0;
+            Py_ssize_t count = PySequence_Fast_GET_SIZE(seq);
+            if (count > MAX_PANELS) {
+                Py_DECREF(seq);
+                PyErr_Format(PyExc_ValueError, "panel_types supports at most %d panels", MAX_PANELS);
+                return 0;
+            }
+            for (Py_ssize_t i = 0; i < count; i++) {
+                long long pt = 0;
+                if (!int_range_arg(PySequence_Fast_GET_ITEM(seq, i), 0, 255, &pt)) {
+                    Py_DECREF(seq);
+                    return 0;
+                }
+                c->panel_types[i] = (uint8_t)pt;
+            }
+            n_types = (size_t)count;
+            Py_DECREF(seq);
+            continue;
+        }
         PyErr_Format(PyExc_TypeError, "unknown configuration option: %s", k);
         return 0;
+    }
+    if (n_scales > 0 && n_offsets > 0 && n_scales != n_offsets) {
+        PyErr_SetString(PyExc_ValueError,
+                        "panel_scales and panel_offsets must have the same length");
+        return 0;
+    }
+    const size_t num_types = n_scales ? n_scales : n_offsets;
+    if (n_types > 0 && num_types == 0) {
+        PyErr_SetString(PyExc_ValueError, "panel_types requires panel_scales or panel_offsets");
+        return 0;
+    }
+    if (n_scales == 0 && n_offsets > 0) {
+        for (size_t i = 0; i < n_offsets; i++)
+            c->panel_scale[i] = (panel_rgb_scale){255, 255, 255};
+    }
+    c->num_panel_types = (uint32_t)num_types;
+    if (num_types > 0) {
+        for (size_t i = 0; i < n_types; i++) {
+            if (c->panel_types[i] >= c->num_panel_types) {
+                PyErr_Format(PyExc_ValueError, "panel_types[%zu]=%u exceeds num_panel_types=%u", i,
+                             (unsigned)c->panel_types[i], c->num_panel_types);
+                return 0;
+            }
+        }
     }
     return 1;
 }
@@ -882,6 +1407,33 @@ static PyObject *runtime_upload(Runtime *r, PyObject *args) {
         return raise_native(state((PyObject *)r), s, &e);
     Py_RETURN_NONE;
 }
+static PyObject *runtime_upload_frame(Runtime *r, PyObject *args) {
+    PyObject *data, *po;
+    int channels;
+    long ms;
+    uint32_t pitch;
+    if (!PyArg_ParseTuple(args, "OOil", &data, &po, &channels, &ms) || !uint32_arg(po, &pitch))
+        return NULL;
+    if (ms < 0 || ms > INT_MAX) {
+        PyErr_SetString(PyExc_ValueError, "invalid frame timeout");
+        return NULL;
+    }
+    Py_buffer view;
+    if (!image_buffer(data, &view, r->width, r->height, pitch, channels))
+        return NULL;
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_runtime_upload_frame(r->ptr, view.buf, (size_t)view.len, pitch, channels, (int)ms,
+                                     &e);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&view);
+    if (s)
+        return raise_native(state((PyObject *)r), s, &e);
+    if (PyErr_CheckSignals() < 0)
+        return NULL;
+    Py_RETURN_NONE;
+}
 static PyObject *runtime_draw(Runtime *r, PyObject *args) {
     PyObject *obj;
     float time = 0;
@@ -947,16 +1499,21 @@ static PyObject *runtime_stats(Runtime *r, PyObject *ignored) {
         h75_runtime_stats(r->ptr, &st);
     Py_END_ALLOW_THREADS
     return Py_BuildValue(
-        "{sK,sK,sK,sK,sK,sK,sK,sI,si,sO,sO,sO,sK,sK,sK,sK,sK}", "submitted",
+        "{sK,sK,sK,sK,sK,sK,sK,sI,si,sO,sO,sO,sO,sO,sO,sK,sK,sK,sK,sK,sI,sK,sK}", "submitted",
         (unsigned long long)st.submitted, "consumed", (unsigned long long)st.consumed, "mapped",
         (unsigned long long)st.mapped, "scanned", (unsigned long long)st.scanned, "dropped",
         (unsigned long long)st.dropped, "queue_wait_ns", (unsigned long long)st.queue_wait_ns,
         "render_ns", (unsigned long long)st.render_ns, "queue_occupancy", st.queue_occupancy,
         "state", st.state, "playing", st.playing ? Py_True : Py_False, "paused",
-        st.paused ? Py_True : Py_False, "ready", st.ready ? Py_True : Py_False, "map_ns",
-        (unsigned long long)st.map_ns, "copy_ns", (unsigned long long)st.copy_ns, "scan_ns",
-        (unsigned long long)st.scan_ns, "latency_ns", (unsigned long long)st.latency_ns,
-        "latency_total_ns", (unsigned long long)st.latency_total_ns);
+        st.paused ? Py_True : Py_False, "ready", st.ready ? Py_True : Py_False, "rt_active",
+        st.rt_active ? Py_True : Py_False, "mem_locked", st.mem_locked ? Py_True : Py_False,
+        "pio_oe_active", st.pio_oe_active ? Py_True : Py_False,
+        "map_ns", (unsigned long long)st.map_ns, "copy_ns", (unsigned long long)st.copy_ns,
+        "scan_ns", (unsigned long long)st.scan_ns, "latency_ns",
+        (unsigned long long)st.latency_ns, "latency_total_ns",
+        (unsigned long long)st.latency_total_ns, "active_pwm_bits", st.active_pwm_bits,
+        "pio_dma_xfers", (unsigned long long)st.pio_dma_xfers, "pio_dma_underruns",
+        (unsigned long long)st.pio_dma_underruns);
 }
 static PyObject *runtime_play(Runtime *r, PyObject *obj) {
     module_state *st = state((PyObject *)r);
@@ -992,6 +1549,55 @@ static PyObject *runtime_play_file(Runtime *r, PyObject *args) {
     h75_status s;
     Py_BEGIN_ALLOW_THREADS
         s = h75_runtime_play_file(r->ptr, path, video, loop, scale, overlay, &e);
+        h75_resource_release(overlay);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(state((PyObject *)r), s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *runtime_play_shader(Runtime *r, PyObject *args) {
+    const char *path;
+    float scale;
+    int fxaa;
+    PyObject *obj;
+    if (!PyArg_ParseTuple(args, "sfpO", &path, &scale, &fxaa, &obj))
+        return NULL;
+    h75_resource *overlay = NULL;
+    if (obj != Py_None) {
+        overlay = resource_ptr(obj, state((PyObject *)r));
+        if (!overlay)
+            return NULL;
+        h75_resource_retain(overlay);
+    }
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_runtime_play_shader(r->ptr, path, scale, fxaa, overlay, &e);
+        h75_resource_release(overlay);
+    Py_END_ALLOW_THREADS
+    if (s)
+        return raise_native(state((PyObject *)r), s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *runtime_play_video_shader(Runtime *r, PyObject *args) {
+    const char *video_path, *shader_path;
+    int loop, fxaa;
+    float scale;
+    PyObject *obj;
+    if (!PyArg_ParseTuple(args, "sspfpO", &video_path, &shader_path, &loop, &scale, &fxaa, &obj))
+        return NULL;
+    h75_resource *overlay = NULL;
+    if (obj != Py_None) {
+        overlay = resource_ptr(obj, state((PyObject *)r));
+        if (!overlay)
+            return NULL;
+        h75_resource_retain(overlay);
+    }
+    h75_error e = {0};
+    h75_status s;
+    Py_BEGIN_ALLOW_THREADS
+        s = h75_runtime_play_video_shader(r->ptr, video_path, shader_path, loop, scale, fxaa,
+                                          overlay, &e);
         h75_resource_release(overlay);
     Py_END_ALLOW_THREADS
     if (s)
@@ -1042,6 +1648,7 @@ static PyMethodDef runtime_methods[] = {
     {"try_draw", (PyCFunction)runtime_try_draw, METH_VARARGS, NULL},
     {"read", (PyCFunction)runtime_read, METH_NOARGS, NULL},
     {"upload", (PyCFunction)runtime_upload, METH_VARARGS, NULL},
+    {"upload_frame", (PyCFunction)runtime_upload_frame, METH_VARARGS, NULL},
     {"stats", (PyCFunction)runtime_stats, METH_NOARGS, NULL},
     {"state", (PyCFunction)runtime_state, METH_NOARGS, NULL},
     {"error", (PyCFunction)runtime_error, METH_NOARGS, NULL},
@@ -1054,6 +1661,8 @@ static PyMethodDef runtime_methods[] = {
     {"ready", (PyCFunction)runtime_ready, METH_O, NULL},
     {"play", (PyCFunction)runtime_play, METH_O, NULL},
     {"play_file", (PyCFunction)runtime_play_file, METH_VARARGS, NULL},
+    {"play_shader", (PyCFunction)runtime_play_shader, METH_VARARGS, NULL},
+    {"play_video_shader", (PyCFunction)runtime_play_video_shader, METH_VARARGS, NULL},
     {NULL}};
 static PyType_Slot runtime_slots[] = {{Py_tp_new, runtime_new},
                                       {Py_tp_dealloc, runtime_dealloc},
@@ -1246,6 +1855,24 @@ static PyObject *new_font(PyObject *m, PyObject *args) {
     Py_END_ALLOW_THREADS
     return wrap(PyModule_GetState(m), p, &e);
 }
+static PyObject *scale_font(PyObject *m, PyObject *args) {
+    PyObject *font;
+    float size;
+    if (!PyArg_ParseTuple(args, "Of", &font, &size))
+        return NULL;
+    module_state *st = PyModule_GetState(m);
+    h75_resource *base = resource_ptr(font, st);
+    if (!base)
+        return NULL;
+    h75_resource_retain(base);
+    h75_error e = {0};
+    h75_resource *p;
+    Py_BEGIN_ALLOW_THREADS
+        p = h75_font_scale(base, size, &e);
+        h75_resource_release(base);
+    Py_END_ALLOW_THREADS
+    return wrap(st, p, &e);
+}
 static PyObject *new_text(PyObject *m, PyObject *args) {
     PyObject *font, *text;
     if (!PyArg_ParseTuple(args, "OO", &font, &text))
@@ -1269,6 +1896,31 @@ static PyObject *new_text(PyObject *m, PyObject *args) {
     Py_END_ALLOW_THREADS
     return wrap(PyModule_GetState(m), p, &e);
 }
+static PyObject *validate_config(PyObject *m, PyObject *dict) {
+    h75_config c;
+    if (!parse_config(dict, &c))
+        return NULL;
+    h75_error e = {0};
+    h75_status s = h75_config_validate(&c, &e);
+    if (s)
+        return raise_native(PyModule_GetState(m), s, &e);
+    Py_RETURN_NONE;
+}
+static PyObject *weighted_plan(PyObject *m, PyObject *dict) {
+    h75_config c;
+    if (!parse_config(dict, &c))
+        return NULL;
+    h75_weighted_trim_plan plan = {0};
+    h75_error e = {0};
+    h75_status s = h75_config_weighted_plan(&c, &plan, &e);
+    if (s)
+        return raise_native(PyModule_GetState(m), s, &e);
+    const uint64_t total_us = (uint64_t)plan.est_cycle_us + (uint64_t)c.frame_pause_us;
+    const double est_refresh_hz = total_us > 0 ? 1e6 / (double)total_us : 0.0;
+    return Py_BuildValue("{sI,sd,sI,sI,sd}", "active_bits", plan.active_bits, "effective_drive",
+                         (double)plan.effective_drive, "max_lut_value", plan.max_lut_value,
+                         "est_cycle_us", plan.est_cycle_us, "est_refresh_hz", est_refresh_hz);
+}
 static PyObject *capabilities(PyObject *m, PyObject *ignored) {
     (void)m;
     (void)ignored;
@@ -1291,7 +1943,10 @@ static PyMethodDef methods[] = {{"resource", new_resource, METH_O, NULL},
                                 {"primitive", new_mesh, METH_VARARGS, NULL},
                                 {"mesh", upload_mesh, METH_VARARGS, NULL},
                                 {"font", new_font, METH_VARARGS, NULL},
+                                {"scale_font", scale_font, METH_VARARGS, NULL},
                                 {"text", new_text, METH_VARARGS, NULL},
+                                {"validate_config", validate_config, METH_O, NULL},
+                                {"weighted_plan", weighted_plan, METH_O, NULL},
                                 {"capabilities", capabilities, METH_NOARGS, NULL},
                                 {NULL}};
 static int traverse(PyObject *m, visitproc visit, void *arg) {

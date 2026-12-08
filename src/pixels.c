@@ -1246,6 +1246,43 @@ static inline void apply_panel_brightness_q8(uint8_t * pixels, uint8_t *mapped_p
 
 
 
+static inline void apply_panel_brightness_q8_rgb10a2(const uint32_t *pixels,
+                                                     uint32_t *mapped_pixels,
+                                                     const hub75_display_t *scene) {
+    for (int py = 0; py < scene->num_ports; ++py) {
+        for (int px = 0; px < scene->num_chains; ++px) {
+            const int idx = py * scene->num_chains + px;
+            const int panel_type = scene->panel_types[idx];
+            if ((unsigned)panel_type >= (unsigned)scene->num_panel_types)
+                continue;
+            const uint32_t rq = scene->panel_scale[panel_type].red_q8;
+            const uint32_t gq = scene->panel_scale[panel_type].green_q8;
+            const uint32_t bq = scene->panel_scale[panel_type].blue_q8;
+            const int32_t ro = (int32_t)scene->panel_offset[panel_type].red_q8 * 4;
+            const int32_t go = (int32_t)scene->panel_offset[panel_type].green_q8 * 4;
+            const int32_t bo = (int32_t)scene->panel_offset[panel_type].blue_q8 * 4;
+            if (rq > 254 && gq > 254 && bq > 254 && ro == 0 && go == 0 && bo == 0)
+                continue;
+            const int x0 = px * scene->panel_width;
+            const int y0 = py * scene->panel_height;
+            for (int y = 0; y < scene->panel_height; ++y) {
+                const size_t row = (size_t)(y0 + y) * scene->width + (size_t)x0;
+                for (int x = 0; x < scene->panel_width; ++x) {
+                    const uint32_t v = pixels[row + (size_t)x];
+                    int32_t r = (int32_t)((((v & 0x3FFu) * rq) + 128u) >> 8) + ro;
+                    int32_t g = (int32_t)(((((v >> 10) & 0x3FFu) * gq) + 128u) >> 8) + go;
+                    int32_t b = (int32_t)(((((v >> 20) & 0x3FFu) * bq) + 128u) >> 8) + bo;
+                    r = r < 0 ? 0 : (r > 1023 ? 1023 : r);
+                    g = g < 0 ? 0 : (g > 1023 ? 1023 : g);
+                    b = b < 0 ? 0 : (b > 1023 ? 1023 : b);
+                    mapped_pixels[row + (size_t)x] =
+                        (v & 0xC0000000u) | ((uint32_t)b << 20) | ((uint32_t)g << 10) | (uint32_t)r;
+                }
+            }
+        }
+    }
+}
+
 /* Scratch/LUT ownership follows the mapper thread, never the process. */
 static _Thread_local void *mapper_bits;
 static _Thread_local uint8_t *mapper_image, *mapper_image2;
@@ -1254,14 +1291,16 @@ static _Thread_local size_t mapper_size;
 
 static _Thread_local struct {
     h75_weighted_lut lut;
+    h75_weighted_lut10 lut10;
     uint8_t *image, *image2;
     int8_t *spatial;
     const hub75_display_t *owner;
     size_t bytes, spatial_capacity;
-    uint32_t curve, gamma_bits;
+    uint32_t curve, gamma_bits, pwm_lsb_ns, frame_pause_us, lut_width, lut_panel_height;
     uint32_t spatial_width, spatial_height, spatial_strength_bits;
     uint8_t brightness;
-    bool valid;
+    bool auto_trim_dark, video_record;
+    bool valid, valid10;
 } weighted_mapper;
 
 void hub75_mapper_cache_clear(void) {
@@ -1272,12 +1311,14 @@ void hub75_mapper_cache_clear(void) {
     memset(&weighted_mapper, 0, sizeof(weighted_mapper));
 }
 
-hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *scene, uint8_t *image) {
-    if (!scene || !scene->ring_buf_renderer)
-        return HUB75_ERR_NULL_PARAM;
+static hub75_error_t weighted_prepare_input(
+    const hub75_display_t *scene, uint8_t *image, bool rgb10a2,
+    size_t *words_out, size_t *bytes_out,
+    const uint8_t **input_out, const int8_t **spatial_out, size_t *spatial_bytes_out) {
     size_t words;
-    if (h75_weighted_word_count(scene, &words) != H75_OK ||
-        scene->ring_buf_renderer->item_size != words * sizeof(uint32_t))
+    if (h75_weighted_word_count(scene, &words) != H75_OK)
+        return HUB75_ERR_INVALID_COORDS;
+    if (rgb10a2 && scene->stride != 4)
         return HUB75_ERR_INVALID_COORDS;
     uint8_t *input = image ? image : (uint8_t *)scene->frame_buffer.data;
     if (!input)
@@ -1302,17 +1343,44 @@ hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *sce
      * conceal NaN changes from the strict weighted LUT validator. */
     uint32_t gamma_bits;
     memcpy(&gamma_bits, &scene->gamma, sizeof(gamma_bits));
-    /* Rebuild only on public curve/brightness changes; never via a corrected byte. */
-    if (!weighted_mapper.valid || weighted_mapper.lut.pwm_bits != scene->pwm_bits ||
+    /* Rebuild only on public curve/brightness/trim changes; never via a corrected byte. */
+    const bool lut_stale =
         weighted_mapper.curve != (uint32_t)scene->color_curve ||
-        weighted_mapper.brightness != scene->brightness || weighted_mapper.gamma_bits != gamma_bits) {
-        weighted_mapper.valid = false;
-        if (h75_weighted_lut_build(scene, &weighted_mapper.lut) != H75_OK)
-            return HUB75_ERR_INVALID_COORDS;
+        weighted_mapper.brightness != scene->brightness ||
+        weighted_mapper.gamma_bits != gamma_bits ||
+        weighted_mapper.auto_trim_dark != scene->auto_trim_dark ||
+        weighted_mapper.video_record != scene->video_record ||
+        weighted_mapper.pwm_lsb_ns != scene->pwm_lsb_ns ||
+        weighted_mapper.frame_pause_us != scene->frame_pause_us ||
+        weighted_mapper.lut_width != scene->width ||
+        weighted_mapper.lut_panel_height != scene->panel_height;
+    if (lut_stale ||
+        (!rgb10a2 && (!weighted_mapper.valid || weighted_mapper.lut.pwm_bits != scene->pwm_bits)) ||
+        (rgb10a2 && (!weighted_mapper.valid10 || weighted_mapper.lut10.pwm_bits != scene->pwm_bits))) {
+        if (lut_stale) {
+            weighted_mapper.valid = false;
+            weighted_mapper.valid10 = false;
+        }
+        if (rgb10a2) {
+            weighted_mapper.valid10 = false;
+            if (h75_weighted_lut10_build(scene, &weighted_mapper.lut10) != H75_OK)
+                return HUB75_ERR_INVALID_COORDS;
+            weighted_mapper.valid10 = true;
+        } else {
+            weighted_mapper.valid = false;
+            if (h75_weighted_lut_build(scene, &weighted_mapper.lut) != H75_OK)
+                return HUB75_ERR_INVALID_COORDS;
+            weighted_mapper.valid = true;
+        }
         weighted_mapper.curve = (uint32_t)scene->color_curve;
         weighted_mapper.brightness = scene->brightness;
         weighted_mapper.gamma_bits = gamma_bits;
-        weighted_mapper.valid = true;
+        weighted_mapper.auto_trim_dark = scene->auto_trim_dark;
+        weighted_mapper.video_record = scene->video_record;
+        weighted_mapper.pwm_lsb_ns = scene->pwm_lsb_ns;
+        weighted_mapper.frame_pause_us = scene->frame_pause_us;
+        weighted_mapper.lut_width = scene->width;
+        weighted_mapper.lut_panel_height = scene->panel_height;
     }
     if (scene->image_mapper) {
         if (!scene->image_mapper(input, weighted_mapper.image, scene))
@@ -1322,7 +1390,11 @@ hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *sce
     if (scene->num_panel_types > 1) {
         /* Preserve pixels on panels with no calibration entry as well. */
         memcpy(weighted_mapper.image2, input, bytes);
-        apply_panel_brightness_q8(input, weighted_mapper.image2, scene);
+        if (rgb10a2)
+            apply_panel_brightness_q8_rgb10a2((const uint32_t *)input,
+                                              (uint32_t *)weighted_mapper.image2, scene);
+        else
+            apply_panel_brightness_q8(input, weighted_mapper.image2, scene);
         input = weighted_mapper.image2;
     }
     /* Spatial noise is cached per geometry/strength, never per refresh or frame.
@@ -1353,6 +1425,26 @@ hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *sce
         }
         spatial = weighted_mapper.spatial;
     }
+    *words_out = words;
+    *bytes_out = bytes;
+    *input_out = input;
+    *spatial_out = spatial;
+    *spatial_bytes_out = spatial_bytes;
+    return HUB75_OK;
+}
+
+hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *scene, uint8_t *image) {
+    if (!scene || !scene->ring_buf_renderer)
+        return HUB75_ERR_NULL_PARAM;
+    size_t words = 0, bytes = 0, spatial_bytes = 0;
+    const uint8_t *input = NULL;
+    const int8_t *spatial = NULL;
+    hub75_error_t prep = weighted_prepare_input(scene, image, false, &words, &bytes,
+                                                &input, &spatial, &spatial_bytes);
+    if (prep != HUB75_OK)
+        return prep;
+    if (scene->ring_buf_renderer->item_size != words * sizeof(uint32_t))
+        return HUB75_ERR_INVALID_COORDS;
     /* No legacy temporal accumulator, jitter mask or tone mapper. */
     uint32_t *output = spsc_push_ptr_begin(scene->ring_buf_renderer, 200);
     if (!output)
@@ -1367,6 +1459,75 @@ hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *sce
     }
     spsc_push_ptr_commit(scene->ring_buf_renderer);
     return HUB75_OK;
+}
+
+hub75_error_t hub75_display_map_image_to_weighted_scan_order(
+    const hub75_display_t *scene, uint8_t *image,
+    const uint32_t *blank_addresses, uint32_t *output, size_t output_words) {
+    if (!scene || !blank_addresses || !output)
+        return HUB75_ERR_NULL_PARAM;
+    size_t words = 0, bytes = 0, spatial_bytes = 0;
+    const uint8_t *input = NULL;
+    const int8_t *spatial = NULL;
+    hub75_error_t prep = weighted_prepare_input(scene, image, false, &words, &bytes,
+                                                &input, &spatial, &spatial_bytes);
+    if (prep != HUB75_OK)
+        return prep;
+    if (output_words < words)
+        return HUB75_ERR_INVALID_COORDS;
+    const bool plane_major = scene->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    h75_status status = h75_weighted_encode_scan_order(
+        scene, &weighted_mapper.lut, input, bytes, blank_addresses, plane_major,
+        spatial, spatial ? spatial_bytes : 0, output, output_words);
+    return status == H75_OK ? HUB75_OK : HUB75_ERR_INVALID_COORDS;
+}
+
+hub75_error_t hub75_display_map_image_to_weighted_bcm_rgb10a2(
+    const hub75_display_t *scene, uint32_t *image) {
+    if (!scene || !scene->ring_buf_renderer)
+        return HUB75_ERR_NULL_PARAM;
+    size_t words = 0, bytes = 0, spatial_bytes = 0;
+    const uint8_t *input = NULL;
+    const int8_t *spatial = NULL;
+    hub75_error_t prep = weighted_prepare_input(scene, (uint8_t *)image, true, &words, &bytes,
+                                                &input, &spatial, &spatial_bytes);
+    if (prep != HUB75_OK)
+        return prep;
+    if (scene->ring_buf_renderer->item_size != words * sizeof(uint32_t))
+        return HUB75_ERR_INVALID_COORDS;
+    uint32_t *output = spsc_push_ptr_begin(scene->ring_buf_renderer, 200);
+    if (!output)
+        return HUB75_ERR_RING_BUFFER_FULL;
+    h75_status status = h75_weighted_encode_rgb10a2(
+        scene, &weighted_mapper.lut10, (const uint32_t *)input, bytes,
+        spatial, spatial ? spatial_bytes : 0, output, words);
+    if (status != H75_OK) {
+        spsc_push_ptr_cancel(scene->ring_buf_renderer);
+        return HUB75_ERR_INVALID_COORDS;
+    }
+    spsc_push_ptr_commit(scene->ring_buf_renderer);
+    return HUB75_OK;
+}
+
+hub75_error_t hub75_display_map_image_to_weighted_scan_order_rgb10a2(
+    const hub75_display_t *scene, uint32_t *image,
+    const uint32_t *blank_addresses, uint32_t *output, size_t output_words) {
+    if (!scene || !blank_addresses || !output)
+        return HUB75_ERR_NULL_PARAM;
+    size_t words = 0, bytes = 0, spatial_bytes = 0;
+    const uint8_t *input = NULL;
+    const int8_t *spatial = NULL;
+    hub75_error_t prep = weighted_prepare_input(scene, (uint8_t *)image, true, &words, &bytes,
+                                                &input, &spatial, &spatial_bytes);
+    if (prep != HUB75_OK)
+        return prep;
+    if (output_words < words)
+        return HUB75_ERR_INVALID_COORDS;
+    const bool plane_major = scene->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    h75_status status = h75_weighted_encode_scan_order_rgb10a2(
+        scene, &weighted_mapper.lut10, (const uint32_t *)input, bytes, blank_addresses, plane_major,
+        spatial, spatial ? spatial_bytes : 0, output, output_words);
+    return status == H75_OK ? HUB75_OK : HUB75_ERR_INVALID_COORDS;
 }
 
 __attribute__((hot))

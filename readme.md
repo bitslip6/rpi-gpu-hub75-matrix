@@ -20,7 +20,7 @@ The default remains equal-slot output, with `bit_depth` retaining its existing
 
 | C / Python field | Default | Values |
 | --- | --- | --- |
-| `output_mode` | `H75_OUTPUT_EQUAL_SLOT` / `OutputMode.EQUAL_SLOT` | equal-slot or weighted BCM |
+| `output_mode` | `H75_OUTPUT_EQUAL_SLOT` / `OutputMode.EQUAL_SLOT` | equal-slot, weighted BCM row-major, or weighted BCM plane-major |
 | `pwm_bits` | 11 | 1–11 |
 | `pwm_lsb_ns` | 130 | positive uint32 nanoseconds (1–4294967295) |
 | `color_curve` | `H75_COLOR_CIE` / `ColorCurve.CIE` | CIE or GAMMA (uses existing `gamma`) |
@@ -30,7 +30,7 @@ Physical output supports Pi 5 RIO only; starting it on other hardware returns
 `H75_UNSUPPORTED` (Python `UnsupportedError`) rather than falling back. Physical
 weighted queues require a power-of-two depth of at least 2, so the held frame
 can remain reserved while a successor is published. Offscreen displays accept
-either mode on any host, but only consume/read back RGBA: they do not encode
+all modes on any host, but only consume/read back RGBA: they do not encode
 planes, drive GPIO, or claim to evaluate weighted display quality.
 
 C example and Python demo CLI flags are `--output-mode equal-slot|weighted-bcm`,
@@ -40,14 +40,30 @@ can use `build/release/example_runtime --gpio --output-mode weighted-bcm
 --pwm-bits 11 --pwm-lsb-ns 130 --color-curve cie`. The legacy `./example` accepts
 the same weighted settings with its existing drawing/media options.
 
+The native runtime example defaults to **plane-major weighted BCM**:
+
+```bash
+taskset -c 0-2 ./build/release/example_runtime --width 192 --height 192 \
+  --file shaders/cartoon.glsl --pwm-bits 11 --pwm-lsb-ns 130 --verbose
+```
+
+Select it explicitly with `--output-mode weighted-bcm-plane-major`, or switch
+back to row-major with `--output-mode weighted-bcm` (also `bcm` in the native runtime).
+Row-major scans all bitplanes for a row pair before advancing; plane-major
+scans all row pairs at each bitplane before advancing. Pulse weights, shift
+count, and full-cycle frame swaps are unchanged. Plane-major spreads light
+pulses over the cycle to reduce visible seams and rolling-shutter banding.
+
 For video comparison, the Python demo accepts `--video /path/to/clip.mp4
 --seconds 30 --brightness 64 --preserve-aspect`, alongside either output mode.
 This requires the FFmpeg-enabled in-place extension (`HUB75_BACKEND=gpu`), not
 the default CPU-only build. See [video demo build and comparison commands](python/README.md#video-comparison-with-the-demo).
 
 In C, initialize `h75_config c` with `h75_config_default(&c)`, then set
-`c.output_mode = H75_OUTPUT_WEIGHTED_BCM` before creating/starting the runtime.
-In Python, set `output_mode=h.OutputMode.WEIGHTED_BCM` and optionally
+`c.output_mode = H75_OUTPUT_WEIGHTED_BCM` (or `H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR`)
+before creating/starting the runtime.
+In Python, set `output_mode=h.OutputMode.WEIGHTED_BCM` (or
+`h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR`) and optionally
 `pwm_bits=11, pwm_lsb_ns=130, color_curve=h.ColorCurve.CIE` on `DisplayConfig`;
 keep `offscreen=True` until you intend to activate hardware.
 
@@ -103,8 +119,8 @@ overrides it for weighted output only. No address decisions occur per pixel.
 ### Weighted scanner memory and hot path
 
 - Compact queue frames remain plane-major. On a **new held frame only**, the
-  scanner copies into a private 64-byte-aligned row-major staging buffer:
-  `[row][plane][pixel]`, matching the actual weighted scan order.
+  scanner copies into a private 64-byte-aligned staging buffer in scan order:
+  `[row][plane][pixel]` in row-major mode or `[plane][row][pixel]` in plane-major mode.
 - Each staged uint32 already contains data, row-address and OE blanking bits,
   plus a startup snapshot of non-HUB75 output bits. Repeats stream the same
   buffer without repacking. A typical 64×32×11 scan uses 88 KiB of staging,
@@ -118,18 +134,15 @@ overrides it for weighted output only. No address decisions occur per pixel.
   callback, or division occurs inside the pixel burst. Loop control is once per
   eight pixels; widths must be divisible by 16. Device completion barriers are
   at control boundaries, not per pixel.
-- The initial sequence is blank → shift → latch → expose for every plane of
-  each row. Exposure uses the AArch64 virtual counter and a busy wait, with
-  requested durations rounded up to counter ticks. OE stays blank during
-  address changes and latching, and stop is checked at plane boundaries and
-  during waits. Stop cannot interrupt a single row's shift burst.
+- Exposure uses the AArch64 virtual counter, with requested durations rounded
+  up to counter ticks. OE stays blank during address changes and latching.
+  The scanner can shift part of the next step during the current exposure,
+  retaining the current address and finishing any remaining shift while blank.
 
 Cache hints/first-touch are not a guarantee against Linux preemption, paging,
 or capacity misses on large chains. No automatic `mlockall` or scheduler/host
 tuning is introduced. Requested exposure is best effort; control/MMIO overhead
-and preemption can lengthen it. Shift/exposure **overlap is deliberately deferred**
-until the basic output can be evaluated on a display; it is not simulated by
-leaving OE on beyond the requested exposure.
+and preemption can lengthen it.
 
 The output SPSC slot size is `pwm_bits × scanned_rows × width × 4` bytes in
 weighted mode, not the legacy `bit_depth` slot count. Slots remain immutable
@@ -214,7 +227,7 @@ taskset -c 0-2 ./build/release/example_runtime --width 192 --height 192 \
   --file shaders/whisper.glsl --verbose
 ```
 
-The native demo defaults to GPIO output, 60 FPS, CIE, weighted BCM, and unlimited duration
+The native demo defaults to GPIO output, 60 FPS, CIE, plane-major weighted BCM, and unlimited duration
 (`--seconds -1` or `--seconds forever`). Use `--seconds N` or `--frames N` to
 limit a run. Omitted chains/ports are inferred from width/height and the final
 panel dimensions (64x64 by default).

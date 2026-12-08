@@ -702,7 +702,7 @@ void sdf_text_update(sdf_text_t *t, int32_t display_width) {
     t->dimensions.y = sz.y + (int)ceilf(expand);
 
     // compute the text wrap time if the shape changes
-    if (t->wrap) {
+    if (t->wrap && fabsf(t->speed) > 1e-6f) {
         int32_t maxlen = MAX(t->dimensions.x, t->dimensions.y);
         t->wrap_mod = ((float)maxlen / t->speed) + 1.0f;
     }
@@ -1299,7 +1299,7 @@ static void _sdf_text_update_shape(sdf_text_t *t) {
       pen_y += (int)advs[i];
     }
 
-    if (t->wrap) {
+    if (t->wrap && fabsf(t->speed) > 1e-6f) {
         t->wrap_mod = ((float)t->dimensions.y / t->speed) + 1.0f;
     }
   }

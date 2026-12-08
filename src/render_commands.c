@@ -228,9 +228,21 @@ h75_resource *h75_mesh_upload(const float *v, size_t nv, const uint32_t *edges, 
         o->edges->list[i] = (vec2){(float)edges[i * 2], (float)edges[i * 2 + 1]};
         o->edge_colors->list[i] = (RGB){255, 255, 255};
     }
-    for (size_t i = 0; i < nf; i++)
-        o->faces->list[i] =
-            (vec3){(float)faces[i * 3], (float)faces[i * 3 + 1], (float)faces[i * 3 + 2]};
+    for (size_t i = 0; i < nf; i++) {
+        uint32_t i0 = faces[i * 3], i1 = faces[i * 3 + 1], i2 = faces[i * 3 + 2];
+        o->faces->list[i] = (vec3){(float)i0, (float)i1, (float)i2};
+        vec3 p0 = o->verticies->list[i0];
+        vec3 p1 = o->verticies->list[i1];
+        vec3 p2 = o->verticies->list[i2];
+        vec3 e1 = {p1.x - p0.x, p1.y - p0.y, p1.z - p0.z};
+        vec3 e2 = {p2.x - p0.x, p2.y - p0.y, p2.z - p0.z};
+        vec3 n = {e1.y * e2.z - e1.z * e2.y, e1.z * e2.x - e1.x * e2.z,
+                  e1.x * e2.y - e1.y * e2.x};
+        float len = sqrtf(n.x * n.x + n.y * n.y + n.z * n.z);
+        o->normals->list[i] =
+            len > 1e-12f ? (vec3){n.x / len, n.y / len, n.z / len} : (vec3){0, 0, 0};
+    }
+    o->vertex_normals_ready = false;
     o->draw_mode = nf ? DRAW_FILLED : DRAW_WIRE;
     h75_resource *r = wrap(H75_MESH, o, e);
     if (!r)
@@ -239,6 +251,22 @@ h75_resource *h75_mesh_upload(const float *v, size_t nv, const uint32_t *edges, 
 invalid:
     h75_fail(e, H75_INVALID, "invalid mesh dimensions, indices or nonfinite vertices");
     return NULL;
+}
+h75_status h75_mesh_set_colors(h75_resource *mesh, const uint8_t *rgb, size_t count, h75_error *e) {
+    if (!kind(mesh, H75_MESH) || (count && !rgb))
+        return h75_fail(e, H75_INVALID, "expected mesh and RGB color array");
+    pthread_mutex_lock(&h75_resources_mutex);
+    object_t *o = mesh->u.mesh;
+    h75_status s = H75_OK;
+    if (!o || !o->edge_colors || count != o->edge_colors->length) {
+        s = h75_fail(e, H75_INVALID, "color count must equal mesh edge/face color length (%u)",
+                     o && o->edge_colors ? (unsigned)o->edge_colors->length : 0u);
+    } else {
+        for (size_t i = 0; i < count; i++)
+            o->edge_colors->list[i] = (RGB){rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]};
+    }
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
 }
 h75_resource *h75_font_load(const char *path, float size, h75_error *e) {
     if (!path || !isfinite(size) || size < 0 || size > 256) {
@@ -257,6 +285,25 @@ h75_resource *h75_font_load(const char *path, float size, h75_error *e) {
     h75_resource *r = wrap(H75_FONT, f, e);
     if (!r)
         sdf_font_free(f);
+    return r;
+}
+h75_resource *h75_font_scale(h75_resource *base, float size, h75_error *e) {
+    if (!kind(base, H75_FONT) || !isfinite(size) || size <= 0 || size > 256) {
+        h75_fail(e, H75_INVALID, "expected font and size in (0,256]");
+        return NULL;
+    }
+    if (!base->u.font || base->u.font->line_height <= 0.0f) {
+        h75_fail(e, H75_INVALID, "base font has non-positive line height");
+        return NULL;
+    }
+    sdf_font_t *scaled = sdf_font_create_scaled(base->u.font, size);
+    if (!scaled) {
+        h75_fail(e, H75_MEMORY, "scaling SDF font");
+        return NULL;
+    }
+    h75_resource *r = wrap(H75_FONT, scaled, e);
+    if (!r)
+        sdf_font_free(scaled);
     return r;
 }
 h75_resource *h75_text_new(h75_resource *font, const char *text, h75_error *e) {
@@ -311,6 +358,7 @@ void h75_resource_release(h75_resource *r) {
         free(r->u.scene.meshes);
         free(r->u.scene.transforms);
         free(r->u.scene.velocity);
+        free(r->u.scene.dump_sm_path);
         break;
     case H75_DRAWLIST:
         for (size_t i = 0; i < r->u.list.count; i++) {
@@ -393,12 +441,24 @@ static h75_status property(h75_resource *r, const char *name, float *v, size_t *
                 goto invalid;
         }
     }
-    if (r->kind == H75_SCENE && !strcmp(name, "ambient")) {
-        if (set && *n == 3 &&
-            (v[0] < 0 || v[0] > 1 || v[1] < 0 || v[1] > 1 || v[2] < 0 || v[2] > 1))
-            goto invalid;
-        p = &r->u.scene.native->lighting.ambient.r;
-        count = 3;
+    if (r->kind == H75_SCENE) {
+        if (!strcmp(name, "ambient")) {
+            if (set && *n == 3 &&
+                (v[0] < 0 || v[0] > 1 || v[1] < 0 || v[1] > 1 || v[2] < 0 || v[2] > 1))
+                goto invalid;
+            p = &r->u.scene.native->lighting.ambient.r;
+            count = 3;
+        } else if (!strcmp(name, "zbuffer_enabled")) {
+            if (set) {
+                if (*n != 1 || (v[0] != 0 && v[0] != 1))
+                    goto invalid;
+                r->u.scene.native->zbuffer_enabled = v[0] != 0;
+            } else {
+                v[0] = r->u.scene.native->zbuffer_enabled ? 1.0f : 0.0f;
+                *n = 1;
+            }
+            return H75_OK;
+        }
     }
     if (r->kind == H75_MESH) {
         object_t *o = r->u.mesh;
@@ -452,6 +512,11 @@ static h75_status property(h75_resource *r, const char *name, float *v, size_t *
         *n = 2;
         return H75_OK;
     }
+    if (r->kind == H75_FONT && !strcmp(name, "line_height") && !set) {
+        v[0] = sdf_font_get_line_height(r->u.font);
+        *n = 1;
+        return H75_OK;
+    }
     if (r->kind == H75_TEXT) {
         sdf_text_t *t = r->u.text.native;
         if (!strcmp(name, "dimensions") && !set) {
@@ -459,6 +524,15 @@ static h75_status property(h75_resource *r, const char *name, float *v, size_t *
             v[0] = (float)d.x;
             v[1] = (float)d.y;
             *n = 2;
+            return H75_OK;
+        }
+        if (!strcmp(name, "line_extents") && !set) {
+            (void)sdf_text_measure_px(t);
+            sdf_line_extents_t ext = sdf_text_compute_line_extents(t);
+            v[0] = ext.top;
+            v[1] = ext.bottom;
+            v[2] = ext.height;
+            *n = 3;
             return H75_OK;
         }
         if (!set) {
@@ -504,6 +578,31 @@ static h75_status property(h75_resource *r, const char *name, float *v, size_t *
                 *n = 1;
                 return H75_OK;
             }
+            if (!strcmp(name, "outline_smooth")) {
+                v[0] = t->effects.outline_smooth;
+                *n = 1;
+                return H75_OK;
+            }
+            if (!strcmp(name, "glow_radius")) {
+                v[0] = t->effects.glow_radius;
+                *n = 1;
+                return H75_OK;
+            }
+            if (!strcmp(name, "softness")) {
+                v[0] = t->softness;
+                *n = 1;
+                return H75_OK;
+            }
+            if (!strcmp(name, "valign")) {
+                v[0] = (float)t->valign;
+                *n = 1;
+                return H75_OK;
+            }
+            if (!strcmp(name, "orientation")) {
+                v[0] = (float)t->orient;
+                *n = 1;
+                return H75_OK;
+            }
             if (!strcmp(name, "wrap")) {
                 v[0] = t->wrap;
                 *n = 1;
@@ -519,8 +618,11 @@ static h75_status property(h75_resource *r, const char *name, float *v, size_t *
                 *n = 3;
                 return H75_OK;
             }
-            if (!strcmp(name, "color") || !strcmp(name, "outline_color")) {
-                RGBA c = !strcmp(name, "color") ? t->color : t->effects.outline_color;
+            if (!strcmp(name, "color") || !strcmp(name, "outline_color") ||
+                !strcmp(name, "glow_color")) {
+                RGBA c = !strcmp(name, "color")           ? t->color
+                         : !strcmp(name, "outline_color") ? t->effects.outline_color
+                                                          : t->effects.glow_color;
                 v[0] = c.r;
                 v[1] = c.g;
                 v[2] = c.b;
@@ -555,15 +657,30 @@ static h75_status property(h75_resource *r, const char *name, float *v, size_t *
                 t->effects.weight = v[0];
             else if (!strcmp(name, "outline_width") && *n == 1 && v[0] >= 0 && v[0] <= 1)
                 t->effects.outline_width = v[0];
-            else if ((!strcmp(name, "color") || !strcmp(name, "outline_color")) && *n == 4) {
+            else if (!strcmp(name, "outline_smooth") && *n == 1 && v[0] >= 0.001f && v[0] <= 1.0f)
+                t->effects.outline_smooth = v[0];
+            else if (!strcmp(name, "glow_radius") && *n == 1 && v[0] >= 0.0f && v[0] <= 1.0f)
+                t->effects.glow_radius = v[0];
+            else if (!strcmp(name, "softness") && *n == 1 && v[0] >= 0.001f && v[0] <= 1.0f)
+                t->softness = v[0];
+            else if (!strcmp(name, "valign") && *n == 1 &&
+                     (v[0] == 0.0f || v[0] == 1.0f || v[0] == 2.0f))
+                sdf_text_set_valign(t, (sdf_valign_t)(int)v[0]);
+            else if (!strcmp(name, "orientation") && *n == 1 && (v[0] == 0.0f || v[0] == 1.0f))
+                sdf_text_set_orientation(t, (sdf_orientation_t)(int)v[0]);
+            else if ((!strcmp(name, "color") || !strcmp(name, "outline_color") ||
+                      !strcmp(name, "glow_color")) &&
+                     *n == 4) {
                 for (int j = 0; j < 4; j++)
                     if (v[j] < 0 || v[j] > 255 || v[j] != floorf(v[j]))
                         goto invalid;
                 RGBA c = {(uint8_t)v[0], (uint8_t)v[1], (uint8_t)v[2], (uint8_t)v[3]};
                 if (!strcmp(name, "color"))
                     sdf_text_set_color(t, c);
-                else
+                else if (!strcmp(name, "outline_color"))
                     t->effects.outline_color = c;
+                else
+                    t->effects.glow_color = c;
             } else
                 goto invalid;
             if (strcmp(name, "position") && strcmp(name, "direction") && strcmp(name, "speed") &&
@@ -619,6 +736,25 @@ h75_status h75_text_string(h75_resource *r, const char *text, h75_error *e) {
     pthread_mutex_unlock(&h75_resources_mutex);
     return H75_OK;
 }
+h75_status h75_text_get_string(h75_resource *r, char *buf, size_t *size, h75_error *e) {
+    if (!kind(r, H75_TEXT) || !size)
+        return h75_fail(e, H75_INVALID, "expected text resource and size pointer");
+    pthread_mutex_lock(&h75_resources_mutex);
+    const char *src = (r->u.text.native && r->u.text.native->text) ? r->u.text.native->text : "";
+    const size_t need = strlen(src) + 1;
+    h75_status s = H75_OK;
+    if (!buf) {
+        *size = need;
+    } else if (*size < need) {
+        *size = need;
+        s = h75_fail(e, H75_INVALID, "text buffer too small (need %zu bytes)", need);
+    } else {
+        memcpy(buf, src, need);
+        *size = need;
+    }
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
+}
 h75_status h75_scene_add(h75_resource *r, h75_resource *mesh, h75_resource *transform,
                          vec3 velocity, uint16_t *id, h75_error *e) {
     if (!kind(r, H75_SCENE) || !kind(mesh, H75_MESH) || !kind(transform, H75_TRANSFORM) || !id ||
@@ -670,6 +806,32 @@ done:
     pthread_mutex_unlock(&h75_resources_mutex);
     return status;
 }
+h75_status h75_scene_instance_set_velocity(h75_resource *scene, uint16_t id,
+                                           vec3 angular_velocity, h75_error *e) {
+    if (!kind(scene, H75_SCENE) || !finite_values(&angular_velocity.x, 3))
+        return h75_fail(e, H75_INVALID, "expected scene and finite angular velocity");
+    pthread_mutex_lock(&h75_resources_mutex);
+    h75_status s = H75_OK;
+    if (id >= scene->u.scene.native->count)
+        s = h75_fail(e, H75_INVALID, "invalid scene instance id");
+    else
+        scene->u.scene.velocity[id] = angular_velocity;
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
+}
+h75_status h75_scene_instance_get_velocity(h75_resource *scene, uint16_t id, vec3 *out,
+                                           h75_error *e) {
+    if (!kind(scene, H75_SCENE) || !out)
+        return h75_fail(e, H75_INVALID, "expected scene and velocity output");
+    pthread_mutex_lock(&h75_resources_mutex);
+    h75_status s = H75_OK;
+    if (id >= scene->u.scene.native->count)
+        s = h75_fail(e, H75_INVALID, "invalid scene instance id");
+    else
+        *out = scene->u.scene.velocity[id];
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
+}
 h75_status h75_scene_transforms(h75_resource *r, const float *values, size_t count, h75_error *e) {
     if (!kind(r, H75_SCENE) || !values || count > 65535)
         return h75_fail(e, H75_INVALID, "invalid transform batch");
@@ -719,20 +881,155 @@ h75_status h75_scene_light_set(h75_resource *r, uint16_t id, const char *name, c
         l->color = (RGBF){v[0], v[1], v[2]};
     else if (!strcmp(name, "intensity") && n == 1 && v[0] >= 0 && v[0] <= 1e4f)
         l->intensity = v[0];
-    else if (!strcmp(name, "shadow_zoom") && n == 1 && v[0] >= 1e-4f && v[0] <= 1e4f)
+    else if (!strcmp(name, "shadow_zoom") && n == 1 && v[0] >= 1e-4f && v[0] <= 1e4f) {
         l->shadow_zoom = v[0];
-    else if (!strcmp(name, "shadow_enabled") && n == 1 && (v[0] == 0 || v[0] == 1))
+        l->shadow_vp_valid = false;
+    } else if (!strcmp(name, "shadow_enabled") && n == 1 && (v[0] == 0 || v[0] == 1))
         l->shadow_enabled = v[0] != 0;
     else
         s = h75_fail(e, H75_INVALID, "invalid light property");
     pthread_mutex_unlock(&h75_resources_mutex);
     return s;
 }
+h75_status h75_scene_light_get(h75_resource *r, uint16_t id, const char *name, float *v, size_t *n,
+                               h75_error *e) {
+    if (!kind(r, H75_SCENE) || !name || !v || !n || *n < 16)
+        return h75_fail(e, H75_INVALID, "light property output requires capacity for 16 floats");
+    pthread_mutex_lock(&h75_resources_mutex);
+    light_t *l = r->u.scene.native->get_directional(r->u.scene.native, id);
+    h75_status s = H75_OK;
+    if (!l)
+        s = h75_fail(e, H75_INVALID, "invalid light id");
+    else if (!strcmp(name, "direction")) {
+        v[0] = l->direction.x;
+        v[1] = l->direction.y;
+        v[2] = l->direction.z;
+        *n = 3;
+    } else if (!strcmp(name, "color")) {
+        v[0] = l->color.r;
+        v[1] = l->color.g;
+        v[2] = l->color.b;
+        *n = 3;
+    } else if (!strcmp(name, "intensity")) {
+        v[0] = l->intensity;
+        *n = 1;
+    } else if (!strcmp(name, "casts_shadows")) {
+        v[0] = l->casts_shadows ? 1.0f : 0.0f;
+        *n = 1;
+    } else if (!strcmp(name, "shadow_enabled")) {
+        v[0] = l->shadow_enabled ? 1.0f : 0.0f;
+        *n = 1;
+    } else if (!strcmp(name, "shadow_zoom")) {
+        v[0] = l->shadow_zoom;
+        *n = 1;
+    } else
+        s = h75_fail(e, H75_INVALID, "invalid light property");
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
+}
+h75_status h75_scene_light_set_pose(h75_resource *r, uint16_t id, vec3 position, vec3 look_at,
+                                    h75_error *e) {
+    if (!kind(r, H75_SCENE) || !finite_values(&position.x, 3) || !finite_values(&look_at.x, 3))
+        return h75_fail(e, H75_INVALID, "expected scene and finite light pose vectors");
+    const float dx = look_at.x - position.x;
+    const float dy = look_at.y - position.y;
+    const float dz = look_at.z - position.z;
+    const float len2 = dx * dx + dy * dy + dz * dz;
+    if (!isfinite(len2) || len2 < 1e-10f)
+        return h75_fail(e, H75_INVALID, "light position and look_at must not coincide");
+    const float inv_len = 1.0f / sqrtf(len2);
+    pthread_mutex_lock(&h75_resources_mutex);
+    light_t *l = r->u.scene.native->get_directional(r->u.scene.native, id);
+    h75_status s = H75_OK;
+    if (!l) {
+        s = h75_fail(e, H75_INVALID, "invalid light id");
+    } else {
+        l->position = position;
+        l->direction = (vec3){dx * inv_len, dy * inv_len, dz * inv_len};
+        l->shadow_vp_valid = false;
+    }
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
+}
+h75_status h75_scene_set_debug_checker(h75_resource *scene, bool enabled, uint8_t tile_px,
+                                       float strength, RGB color, h75_error *e) {
+    if (!kind(scene, H75_SCENE) || !isfinite(strength) || strength < 0.0f || strength > 1.0f)
+        return h75_fail(e, H75_INVALID, "expected scene and checker strength in [0,1]");
+    pthread_mutex_lock(&h75_resources_mutex);
+    scene3d_t *os = scene->u.scene.native;
+    os->debug.overlay_checker = enabled;
+    os->debug.checker_size = tile_px ? tile_px : 8u;
+    os->debug.checker_strength = strength;
+    os->debug.checker_color = color;
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return H75_OK;
+}
+h75_status h75_scene_set_debug_shadow_vis(h75_resource *scene, bool enabled, uint8_t light_index,
+                                          float strength, RGB lit_color, RGB shadow_color,
+                                          h75_error *e) {
+    if (!kind(scene, H75_SCENE) || !isfinite(strength) || strength < 0.0f || strength > 1.0f)
+        return h75_fail(e, H75_INVALID, "expected scene and shadow vis strength in [0,1]");
+    pthread_mutex_lock(&h75_resources_mutex);
+    scene3d_t *os = scene->u.scene.native;
+    h75_status s = H75_OK;
+    if (enabled && light_index >= os->lighting.num_lights) {
+        s = h75_fail(e, H75_INVALID, "invalid light index for shadow visualization");
+    } else {
+        os->debug.overlay_shadow_vis = enabled;
+        os->debug.shadow_vis_light = light_index;
+        os->debug.shadow_vis_strength = strength;
+        os->debug.shadow_vis_color_lit = lit_color;
+        os->debug.shadow_vis_color_shadow = shadow_color;
+    }
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
+}
+h75_status h75_scene_dump_shadowmap_png(h75_resource *scene, uint16_t light_index, const char *path,
+                                        h75_error *e) {
+#ifndef HAVE_LIBPNG
+    (void)scene;
+    (void)light_index;
+    (void)path;
+    return h75_fail(e, H75_UNSUPPORTED, "shadowmap PNG dump requires a build with libpng");
+#else
+    if (!kind(scene, H75_SCENE) || !path || !path[0] || strlen(path) >= 4096)
+        return h75_fail(e, H75_INVALID, "expected scene and non-empty shadowmap output path");
+    char *copy = strdup(path);
+    if (!copy)
+        return h75_fail(e, H75_MEMORY, "copying shadowmap path");
+    pthread_mutex_lock(&h75_resources_mutex);
+    h75_status s = H75_OK;
+    if (light_index >= scene->u.scene.native->lighting.num_lights) {
+        free(copy);
+        s = h75_fail(e, H75_INVALID, "invalid light id for shadowmap dump");
+    } else {
+        free(scene->u.scene.dump_sm_path);
+        scene->u.scene.dump_sm_path = copy;
+        scene->u.scene.dump_sm_light = light_index;
+        scene->u.scene.dump_sm_pending = true;
+    }
+    pthread_mutex_unlock(&h75_resources_mutex);
+    return s;
+#endif
+}
+static bool valid_blit_src_rect(const image_buffer_t *src, const float *p) {
+    if (p[4] == 0.0f && p[5] == 0.0f && p[6] == 0.0f && p[7] == 0.0f)
+        return true;
+    return p[4] >= 0.0f && p[5] >= 0.0f && p[6] > 0.0f && p[7] > 0.0f &&
+           p[4] + p[6] <= (float)src->dimensions.x && p[5] + p[7] <= (float)src->dimensions.y;
+}
 static h75_status command_validate(const h75_command *c, h75_error *e) {
-    if (!c || c->op < H75_CLEAR || c->op > H75_RENDER_TEXT || !finite_values(c->p, 8))
+    if (!c || c->op < H75_CLEAR || c->op > H75_CIRCLE || !finite_values(c->p, 8))
         goto invalid;
-    if (c->op == H75_BLIT && !kind(c->a, H75_IMAGE))
-        goto invalid;
+    if (c->op == H75_BLIT) {
+        if (!kind(c->a, H75_IMAGE) || c->p[2] < 0.0f || c->p[3] < 0.0f ||
+            !valid_blit_src_rect(c->a->u.image, c->p))
+            goto invalid;
+    }
+    if (c->op == H75_BLIT_SINE) {
+        if (!kind(c->a, H75_IMAGE) || fabsf(c->p[2]) > 100.0f || fabsf(c->p[3]) > 4096.0f)
+            goto invalid;
+    }
     if (c->op == H75_RENDER_SCENE && (!kind(c->a, H75_SCENE) || !kind(c->b, H75_CAMERA)))
         goto invalid;
     if (c->op == H75_RENDER_TEXT && !kind(c->a, H75_TEXT))
@@ -741,6 +1038,18 @@ static h75_status command_validate(const h75_command *c, h75_error *e) {
         for (int i = 0; i < (c->op == H75_PIXEL ? 2 : 4); i++)
             if (c->p[i] < 0 || c->p[i] > 65535 || c->p[i] != floorf(c->p[i]))
                 goto invalid;
+    }
+    if (c->op == H75_RECT) {
+        for (int i = 0; i < 4; i++)
+            if (c->p[i] < -65535.0f || c->p[i] > 65535.0f || c->p[i] != floorf(c->p[i]))
+                goto invalid;
+    }
+    if (c->op == H75_CIRCLE) {
+        if (c->p[0] < -65535.0f || c->p[0] > 65535.0f || c->p[0] != floorf(c->p[0]) ||
+            c->p[1] < -65535.0f || c->p[1] > 65535.0f || c->p[1] != floorf(c->p[1]) ||
+            c->p[2] < 0.0f || c->p[2] > 65535.0f || c->p[2] != floorf(c->p[2]) ||
+            (c->p[3] != 0.0f && c->p[3] != 1.0f))
+            goto invalid;
     }
     if (c->op == H75_POLYGON || c->op == H75_GRADIENT) {
         if (c->polygon.num_points < 3 || c->polygon.num_points > MAX_POLY_POINTS)
@@ -849,6 +1158,7 @@ static h75_status text_cache(h75_resource *r, h75_error *e) {
     if (t->shape_dirty)
         return h75_fail(e, H75_MEMORY, "shaping cached text");
     int minx = 0, miny = 0, maxx = 1, maxy = 1;
+    bool has_glyph = false;
     const int pad = 2 + (int)ceilf(fmaxf(t->effects.glow_radius, t->effects.outline_width));
     for (size_t i = 0; i < t->_glyph_count; i++) {
         sdf_glyph_t *g = t->font->table[t->_glyph_indices[i] & 255u];
@@ -857,17 +1167,27 @@ static h75_status text_cache(h75_resource *r, h75_error *e) {
         if (!g)
             continue;
         int gx = t->_ofs_x[i], gy = t->_ofs_y[i];
-        if (gx - pad < minx)
-            minx = gx - pad;
-        if (gy - pad < miny)
-            miny = gy - pad;
-        if (gx + g->width + pad > maxx)
-            maxx = gx + g->width + pad;
-        if (gy + g->height + pad > maxy)
-            maxy = gy + g->height + pad;
+        int x0_g = gx - pad, y0_g = gy - pad;
+        int x1_g = gx + (int)g->width + pad, y1_g = gy + (int)g->height + pad;
+        if (!has_glyph) {
+            minx = x0_g;
+            miny = y0_g;
+            maxx = x1_g;
+            maxy = y1_g;
+            has_glyph = true;
+        } else {
+            if (x0_g < minx)
+                minx = x0_g;
+            if (y0_g < miny)
+                miny = y0_g;
+            if (x1_g > maxx)
+                maxx = x1_g;
+            if (y1_g > maxy)
+                maxy = y1_g;
+        }
     }
     int64_t w = (int64_t)maxx - minx, h = (int64_t)maxy - miny;
-    if (w <= 0 || h <= 0 || w > 65535 || h > 4096 || w * h * 4 > SPSC_MAX_ITEM_SIZE)
+    if (w <= 0 || h <= 0 || w > 65535 || h > 65535 || w * h * 4 > SPSC_MAX_ITEM_SIZE)
         return h75_fail(e, H75_INVALID, "cached text exceeds image allocation limits");
     image_buffer_t *im = image_buffer_new((int32_t)w, (int32_t)h);
     if (!im)
@@ -884,6 +1204,134 @@ static h75_status text_cache(h75_resource *r, h75_error *e) {
     r->u.text.cache_y = miny;
     r->u.text.dirty = false;
     return H75_OK;
+}
+
+static inline void blend_pixel(hub75_display_t *d, int32_t x, int32_t y, RGBA col) {
+    if (x < 0 || y < 0 || x >= (int32_t)d->width || y >= (int32_t)d->height)
+        return;
+    RGBA *dst = &d->frame_buffer.data[(size_t)y * (size_t)d->width + (size_t)x];
+    composite_rgba(dst, &col, dst);
+}
+static int32_t isqrt64(int64_t n) {
+    if (n <= 0)
+        return 0;
+    int64_t r = (int64_t)sqrt((double)n);
+    while ((r + 1) * (r + 1) <= n)
+        r++;
+    while (r * r > n)
+        r--;
+    return (int32_t)r;
+}
+static void raster_rect(hub75_display_t *d, int32_t x0, int32_t y0, int32_t x1, int32_t y1,
+                        RGBA col) {
+    if (col.a == 0)
+        return;
+    if (x0 > x1) {
+        int32_t tmp = x0;
+        x0 = x1;
+        x1 = tmp;
+    }
+    if (y0 > y1) {
+        int32_t tmp = y0;
+        y0 = y1;
+        y1 = tmp;
+    }
+    const int32_t max_x = (int32_t)d->width - 1;
+    const int32_t max_y = (int32_t)d->height - 1;
+    if (x1 < 0 || y1 < 0 || x0 > max_x || y0 > max_y)
+        return;
+    if (x0 < 0)
+        x0 = 0;
+    if (y0 < 0)
+        y0 = 0;
+    if (x1 > max_x)
+        x1 = max_x;
+    if (y1 > max_y)
+        y1 = max_y;
+    for (int32_t y = y0; y <= y1; y++) {
+        RGBA *row = d->frame_buffer.data + (size_t)y * (size_t)d->width;
+        if (col.a == 255) {
+            for (int32_t x = x0; x <= x1; x++)
+                row[x] = col;
+        } else {
+            for (int32_t x = x0; x <= x1; x++)
+                composite_rgba(&row[x], &col, &row[x]);
+        }
+    }
+}
+static void raster_circle(hub75_display_t *d, int32_t cx, int32_t cy, int32_t radius, bool filled,
+                          RGBA col) {
+    if (col.a == 0)
+        return;
+    if (radius == 0) {
+        blend_pixel(d, cx, cy, col);
+        return;
+    }
+    if (filled) {
+        const int32_t max_x = (int32_t)d->width - 1;
+        const int32_t max_y = (int32_t)d->height - 1;
+        const int64_t r2 = (int64_t)radius * (int64_t)radius;
+        int32_t y_min = cy - radius;
+        int32_t y_max = cy + radius;
+        if (y_min < 0)
+            y_min = 0;
+        if (y_max > max_y)
+            y_max = max_y;
+        for (int32_t py = y_min; py <= y_max; py++) {
+            const int64_t dy = (int64_t)(py - cy);
+            const int32_t dx = isqrt64(r2 - dy * dy);
+            int32_t x0 = cx - dx;
+            int32_t x1 = cx + dx;
+            if (x1 < 0 || x0 > max_x)
+                continue;
+            if (x0 < 0)
+                x0 = 0;
+            if (x1 > max_x)
+                x1 = max_x;
+            RGBA *row = d->frame_buffer.data + (size_t)py * (size_t)d->width;
+            if (col.a == 255) {
+                for (int32_t x = x0; x <= x1; x++)
+                    row[x] = col;
+            } else {
+                for (int32_t x = x0; x <= x1; x++)
+                    composite_rgba(&row[x], &col, &row[x]);
+            }
+        }
+        return;
+    }
+    /* Midpoint circle outline without double-blending overlapping octant points. */
+    int32_t x = radius;
+    int32_t y = 0;
+    int32_t err = 1 - x;
+    while (x >= y) {
+        if (y == 0) {
+            blend_pixel(d, cx + x, cy, col);
+            blend_pixel(d, cx - x, cy, col);
+            blend_pixel(d, cx, cy + x, col);
+            blend_pixel(d, cx, cy - x, col);
+        } else if (x == y) {
+            blend_pixel(d, cx + x, cy + y, col);
+            blend_pixel(d, cx - x, cy + y, col);
+            blend_pixel(d, cx + x, cy - y, col);
+            blend_pixel(d, cx - x, cy - y, col);
+        } else {
+            blend_pixel(d, cx + x, cy + y, col);
+            blend_pixel(d, cx - x, cy + y, col);
+            blend_pixel(d, cx + x, cy - y, col);
+            blend_pixel(d, cx - x, cy - y, col);
+            blend_pixel(d, cx + y, cy + x, col);
+            blend_pixel(d, cx - y, cy + x, col);
+            blend_pixel(d, cx + y, cy - x, col);
+            blend_pixel(d, cx - y, cy - x, col);
+        }
+        y++;
+        if (err <= 0) {
+            err += 2 * y + 1;
+        } else {
+            x--;
+            err += 2 * (y - x) + 1;
+        }
+    }
 }
 
 /* Caller holds h75_resources_mutex. Every display TLS binding is on the actual
@@ -928,20 +1376,48 @@ h75_status h75_command_execute(hub75_display_t *d, const h75_command *c, float t
             break;
         }
         image_buffer_t *src = c->a->u.image;
+        if (!valid_blit_src_rect(src, c->p)) {
+            s = h75_fail(e, H75_INVALID, "blit source rectangle exceeds image bounds");
+            break;
+        }
+        float sx = 0.0f, sy = 0.0f, sw = (float)src->dimensions.x, sh = (float)src->dimensions.y;
+        if (c->p[4] != 0.0f || c->p[5] != 0.0f || c->p[6] != 0.0f || c->p[7] != 0.0f) {
+            sx = c->p[4];
+            sy = c->p[5];
+            sw = c->p[6];
+            sh = c->p[7];
+        }
         float w = c->p[2], h = c->p[3];
         if (w == 0)
-            w = (float)src->dimensions.x;
+            w = sw;
         if (h == 0)
-            h = (float)src->dimensions.y;
+            h = sh;
         if (w <= 0 || h <= 0) {
             s = h75_fail(e, H75_INVALID, "blit dimensions must be positive");
             break;
         }
         composite_rgba_over_rgba(&d->frame_buffer, src,
                                  (vec4){c->p[0], c->p[1], c->p[0] + w, c->p[1] + h},
-                                 (vec4){0, 0, (float)src->dimensions.x, (float)src->dimensions.y});
+                                 (vec4){sx, sy, sx + sw, sy + sh});
         break;
     }
+    case H75_BLIT_SINE: {
+        if (c->a->exports) {
+            s = h75_fail(e, H75_BUSY, "release writable image views before drawing");
+            break;
+        }
+        composite_rgba_sine_over_rgba(&d->frame_buffer, c->a->u.image, c->p[0], c->p[1], c->p[2],
+                                      c->p[3], c->p[4] * time);
+        break;
+    }
+    case H75_RECT:
+        raster_rect(d, (int32_t)c->p[0], (int32_t)c->p[1], (int32_t)c->p[2], (int32_t)c->p[3],
+                    c->color);
+        break;
+    case H75_CIRCLE:
+        raster_circle(d, (int32_t)c->p[0], (int32_t)c->p[1], (int32_t)c->p[2], c->p[3] != 0.0f,
+                      c->color);
+        break;
     case H75_RENDER_SCENE: {
         scene3d_t *scene = c->a->u.scene.native;
         if (!camera_valid(&c->b->u.camera)) {
@@ -960,6 +1436,13 @@ h75_status h75_command_execute(hub75_display_t *d, const h75_command *c, float t
             animated[i].rotation.y += velocity.y * time;
             animated[i].rotation.z += velocity.z * time;
             scene->instances[i].xform = &animated[i];
+        }
+        if (c->a->u.scene.dump_sm_pending && c->a->u.scene.dump_sm_path) {
+            api_scene3d_dump_shadowmap_png(c->a->u.scene.dump_sm_light,
+                                           c->a->u.scene.dump_sm_path);
+            c->a->u.scene.dump_sm_pending = false;
+            free(c->a->u.scene.dump_sm_path);
+            c->a->u.scene.dump_sm_path = NULL;
         }
         api.render_scene3d(&c->b->u.camera, scene, NULL);
         if (hub75_api_render_status() != HUB75_OK)
@@ -1083,4 +1566,35 @@ h75_status h75_image_copy(h75_resource *r, void *out, size_t size, h75_error *e)
         memcpy(out, r->u.image->data, size);
     pthread_mutex_unlock(&h75_resources_mutex);
     return s;
+}
+h75_status h75_image_save_png(h75_resource *image, const char *path, h75_error *e) {
+#ifndef HAVE_LIBPNG
+    (void)image;
+    (void)path;
+    return h75_fail(e, H75_UNSUPPORTED, "PNG saving requires a build with libpng");
+#else
+    if (!kind(image, H75_IMAGE) || !path || !path[0])
+        return h75_fail(e, H75_INVALID, "expected image and non-empty PNG output path");
+    pthread_mutex_lock(&h75_resources_mutex);
+    if (image->exports) {
+        pthread_mutex_unlock(&h75_resources_mutex);
+        return h75_fail(e, H75_BUSY, "release writable image views before saving");
+    }
+    const image_buffer_t *im = image->u.image;
+    const size_t bytes = (size_t)im->row_stride * (size_t)im->dimensions.y;
+    uint8_t *copy = malloc(bytes ? bytes : 1);
+    if (!copy) {
+        pthread_mutex_unlock(&h75_resources_mutex);
+        return h75_fail(e, H75_MEMORY, "allocating image snapshot for PNG save");
+    }
+    memcpy(copy, im->data, bytes);
+    image_buffer_t snap = {
+        .dimensions = im->dimensions, .row_stride = im->row_stride, .data = (RGBA *)copy};
+    pthread_mutex_unlock(&h75_resources_mutex);
+    int rc = png_write_buffer(path, &snap);
+    free(copy);
+    if (rc != 0)
+        return h75_fail(e, H75_IO, "cannot save PNG: %s", path);
+    return H75_OK;
+#endif
 }

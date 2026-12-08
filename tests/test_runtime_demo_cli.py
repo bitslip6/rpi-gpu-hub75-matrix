@@ -41,6 +41,62 @@ class RuntimeDemoCLI(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("--shader-aa", result.stderr)
 
+    def test_video_shader_rejects_invalid_arguments(self):
+        for args in (
+            ("--video-shader",),
+            ("--video-shader", "--loop"),
+            ("--video-shader", "not_a_shader.mp4"),
+            ("--video-shader", "shaders/retro_tv.glsl"),
+            ("--file", "shaders/retro_tv.glsl", "--video-shader", "shaders/retro_tv.glsl"),
+        ):
+            with self.subTest(args=args):
+                result = self.run_demo(*args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--video-shader", result.stderr)
+
+    @unittest.skipUnless(os.environ.get("H75_TEST_GPU") == "1", "set H75_TEST_GPU=1 for EGL tests")
+    def test_video_shader_transforms_and_keeps_upright_orientation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            # 16x16 YUV4MPEG2 split horizontally: top half red, bottom half blue
+            video = Path(directory) / "split.mp4"
+            y_plane = bytes([81]) * (16 * 8) + bytes([41]) * (16 * 8)
+            u_plane = bytes([90]) * (8 * 4) + bytes([240]) * (8 * 4)
+            v_plane = bytes([240]) * (8 * 4) + bytes([110]) * (8 * 4)
+            video.write_bytes(
+                b"YUV4MPEG2 W16 H16 F30:1 Ip A1:1 C420jpeg\n"
+                + (b"FRAME\n" + y_plane + u_plane + v_plane) * 6
+            )
+            passthrough = Path(directory) / "pass.glsl"
+            passthrough.write_text(
+                "void mainImage(out vec4 c, in vec2 p) {\n"
+                "    c = texture(iChannel0, p / iResolution.xy);\n"
+                "}\n"
+            )
+            out = self.render_dump("--file", str(video), "--video-shader", str(passthrough))
+            # Top row center must be red; bottom row center must be blue.
+            top_px = out[(4 * 128 + 64) * 4:(4 * 128 + 64) * 4 + 4]
+            bot_px = out[(60 * 128 + 64) * 4:(60 * 128 + 64) * 4 + 4]
+            self.assertGreater(top_px[0], 180)
+            self.assertLess(top_px[2], 60)
+            self.assertGreater(bot_px[2], 180)
+            self.assertLess(bot_px[0], 60)
+
+            # Retro TV shader at 192x192 with FXAA must compile and render cleanly.
+            retro = Path(__file__).resolve().parents[1] / "shaders" / "retro_tv.glsl"
+            dump = Path(directory) / "retro.rgba"
+            result = self.run_demo(
+                "--width", "192", "--height", "192", "--warmup", "0", "--frames", "3",
+                "--file", str(video), "--video-shader", str(retro), "--shader-aa", "fxaa",
+                "--dump", str(dump),
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            retro_data = dump.read_bytes()
+            self.assertEqual(len(retro_data), 192 * 192 * 4)
+            # Corner outside curved CRT tube is dark bezel; center stays lit.
+            self.assertLess(max(retro_data[:3]), 40)
+            center_off = (96 * 192 + 96) * 4
+            self.assertGreater(max(retro_data[center_off:center_off + 3]), 80)
+
     @unittest.skipUnless(os.environ.get("H75_TEST_GPU") == "1", "set H75_TEST_GPU=1 for EGL tests")
     def test_shader_fxaa_smooths_diagonal_at_native_resolution(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -380,7 +436,37 @@ class RuntimeDemoCLI(unittest.TestCase):
         self.assertIn("--loop", result.stdout)
         self.assertIn("--shader-aa off|fxaa", result.stdout)
         self.assertNotRegex(result.stdout, r"--shader(?:\s|$)")
-        self.assertNotIn("--video", result.stdout)
+        self.assertIn("--video-record", result.stdout)
+        self.assertIn("--auto-trim-dark", result.stdout)
+        self.assertNotRegex(result.stdout, r"--video(?:\s|$)")
+
+    def test_video_record_option(self):
+        ok = self.run_demo("--offscreen", "--output-mode", "weighted-bcm-plane-major",
+                           "--video-record", "--frames", "2")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        bad = self.run_demo("--offscreen", "--output-mode", "equal-slot",
+                            "--video-record", "--frames", "1")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("--video-record requires a weighted output mode", bad.stderr)
+
+    def test_auto_trim_dark_option_and_dashboard(self):
+        ok = self.run_demo("--output-mode", "weighted-bcm-plane-major",
+                           "--width", "192", "--height", "192",
+                           "--pwm-bits", "11", "--brightness", "64",
+                           "--auto-trim-dark", "--verbose",
+                           "--warmup", "0", "--frames", "1")
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn("active bits 8/11", ok.stderr)
+        untrimmed = self.run_demo("--output-mode", "weighted-bcm-plane-major",
+                                  "--width", "192", "--height", "192",
+                                  "--pwm-bits", "11", "--brightness", "64",
+                                  "--verbose", "--warmup", "0", "--frames", "1")
+        self.assertEqual(untrimmed.returncode, 0, untrimmed.stderr)
+        self.assertIn("active bits 11/11", untrimmed.stderr)
+        bad = self.run_demo("--output-mode", "equal-slot",
+                            "--auto-trim-dark", "--frames", "1")
+        self.assertEqual(bad.returncode, 2)
+        self.assertIn("--auto-trim-dark requires a weighted output mode", bad.stderr)
 
     def test_file_requires_path(self):
         for args in (["--file"], ["--file", "--frames", "1"]):

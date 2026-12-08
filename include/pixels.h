@@ -91,6 +91,18 @@ hub75_error_t hub75_display_map_image_to_bcm(const hub75_display_t *scene, uint8
  * fixed spatial offsets; no legacy temporal/tone state or 8-bit curve
  * quantization. Clear TLS scratch on exit. */
 hub75_error_t hub75_display_map_image_to_weighted_bcm(const hub75_display_t *scene, uint8_t *image);
+/* Fused scan-order variant: applies the same preprocessing/LUT/spatial dither
+ * and writes pre-prefixed scan-order words directly into a caller-supplied
+ * aligned buffer (e.g. a rio_scan_pool slot). */
+hub75_error_t hub75_display_map_image_to_weighted_scan_order(
+    const hub75_display_t *scene, uint8_t *image,
+    const uint32_t *blank_addresses, uint32_t *output, size_t output_words);
+/* 10-bit GL_RGB10_A2 (GL_UNSIGNED_INT_2_10_10_10_REV) weighted BCM mappers. */
+hub75_error_t hub75_display_map_image_to_weighted_bcm_rgb10a2(
+    const hub75_display_t *scene, uint32_t *image);
+hub75_error_t hub75_display_map_image_to_weighted_scan_order_rgb10a2(
+    const hub75_display_t *scene, uint32_t *image,
+    const uint32_t *blank_addresses, uint32_t *output, size_t output_words);
 
 
 /**
