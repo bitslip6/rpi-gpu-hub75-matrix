@@ -122,7 +122,7 @@ static _Thread_local ShadowMap *tls_shadow_maps = NULL;
 static _Thread_local uint16_t tls_shadow_count = 0;
 /* Debug: deferred shadowmap dump request (per-thread) */
 static _Thread_local int tls_dump_sm_index = -1;
-static _Thread_local char tls_dump_sm_path[256];
+static _Thread_local char tls_dump_sm_path[4096];
 
 /* Simple 2x2 PCF sampler in shadow map NDC space */
 static inline float sm_sample_pcf2x2(const ShadowMap *SM, float x_ndc, float y_ndc, float z_ndc) {
@@ -2028,6 +2028,8 @@ static void api_render_scene3d(const camera_t *cam, const scene3d_t *os, const s
         debug("api_render_scene3d: invalid parameters\n");
         return;
     }
+    scene3d_t *prev_os = tls_current_os;
+    tls_current_os = (scene3d_t *)os;
     /* Prefer explicitly provided lighting; else fall back to scene-owned lighting */
     const scene3d_lighting_t *L = lighting ? lighting : &os->lighting;
     /* Ensure Z-buffer exists and matches current framebuffer size; clear per frame */
@@ -2322,6 +2324,7 @@ static void api_render_scene3d(const camera_t *cam, const scene3d_t *os, const s
         free(tls_shadow_maps);
         tls_shadow_maps = NULL; tls_shadow_count = 0;
     }
+    tls_current_os = prev_os;
 }
 
 /* Public wrappers for scene rendering (FFI-friendly) */

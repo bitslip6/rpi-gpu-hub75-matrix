@@ -45,6 +45,7 @@ class Mapping(IntEnum):
 class OutputMode(IntEnum):
     EQUAL_SLOT = 0
     WEIGHTED_BCM = 1
+    WEIGHTED_BCM_PLANE_MAJOR = 2
 
 
 class ColorCurve(IntEnum):
@@ -83,6 +84,17 @@ class DisplayState(IntEnum):
     CLOSED = 4
 
 
+class TextVAlign(IntEnum):
+    BASELINE = 0
+    TOP = 1
+    BOTTOM = 2
+
+
+class TextOrientation(IntEnum):
+    HORIZONTAL = 0
+    VERTICAL = 1
+
+
 @dataclass(frozen=True)
 class DisplayConfig:
     width: int = 64
@@ -109,6 +121,29 @@ class DisplayConfig:
     pwm_bits: int = 11
     pwm_lsb_ns: int = 130
     color_curve: ColorCurve = ColorCurve.CIE
+    frame_pause_us: int = 0
+    rt_sched: bool = True
+    pio_oe: bool = False
+    video_record: bool = False
+    auto_trim_dark: bool = False
+    panel_scales: tuple[tuple[float, float, float], ...] = ()
+    panel_offsets: tuple[tuple[int, int, int], ...] = ()
+    panel_types: tuple[int, ...] = ()
+
+    def validate(self) -> None:
+        """Validate this configuration using native rules without allocating buffers."""
+        _native.validate_config(asdict(self))
+
+    def weighted_plan(self) -> dict[str, Any]:
+        """Compute weighted BCM active bits, drive, and cycle timing without allocating buffers."""
+        return _native.weighted_plan(asdict(self))
+
+
+def validate_config(config: DisplayConfig) -> None:
+    """Validate a DisplayConfig without allocating runtime buffers."""
+    if not isinstance(config, DisplayConfig):
+        raise TypeError("expected DisplayConfig")
+    config.validate()
 
 
 def capabilities() -> dict[str, Any]:
@@ -154,6 +189,16 @@ def _property(name: str, cast: Any = None) -> property:
         if not isinstance(value, (tuple, list)):
             value = (value,)
         self._handle.set(name, value)
+    return property(get, set)
+
+
+def _rgba_property(name: str) -> property:
+    def get(self: _Resource) -> tuple[int, int, int, int]:
+        v = self._handle.get(name)
+        return (int(v[0]), int(v[1]), int(v[2]), int(v[3]))
+
+    def set(self: _Resource, value: Color) -> None:
+        self._handle.set(name, _rgba(value))
     return property(get, set)
 
 
@@ -224,6 +269,10 @@ class Image(_Resource):
 
     def tobytes(self) -> bytes:
         return self._handle.tobytes()
+
+    def save(self, path: os.PathLike[str] | str) -> None:
+        """Save this RGBA image as a PNG file (requires libpng)."""
+        self._handle.save_png(os.fspath(path))
 
     def transformed(self, mapping: Mapping) -> Image:
         """Return an independent native flip/mirror copy; no Python pixel loop."""
@@ -323,19 +372,106 @@ class Mesh(_Resource):
     def set_color(self, color: tuple[int, int, int]) -> None:
         self._handle.set("color", color)
 
+    def set_colors(self, rgb: Any) -> None:
+        """Set per-edge/per-face RGB colors (uint8 Nx3 buffer or sequence of (r, g, b))."""
+        self._handle.mesh_colors(rgb)
 
-@dataclass(frozen=True)
+
 class Instance:
-    scene: Scene3D
-    id: int
-    mesh: Mesh
-    transform: Transform
+    """Stable ID-based scene instance handle with read/write angular velocity."""
+    def __init__(self, scene: Scene3D, id: int, mesh: Mesh, transform: Transform):
+        self._scene = scene
+        self._id = id
+        self._mesh = mesh
+        self._transform = transform
+
+    @property
+    def scene(self) -> Scene3D:
+        return self._scene
+
+    @property
+    def id(self) -> int:
+        return self._id
+
+    @property
+    def mesh(self) -> Mesh:
+        return self._mesh
+
+    @property
+    def transform(self) -> Transform:
+        return self._transform
+
+    @property
+    def angular_velocity(self) -> tuple[float, float, float]:
+        return self._scene._handle.instance_get_velocity(self._id)
+
+    @angular_velocity.setter
+    def angular_velocity(self, value: Sequence[float]) -> None:
+        self._scene._handle.instance_set_velocity(self._id, tuple(value))
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Instance):
+            return NotImplemented
+        return (self._scene is other._scene and self._id == other._id and
+                self._mesh is other._mesh and self._transform is other._transform)
+
+    def __repr__(self) -> str:
+        return (f"Instance(scene={self._scene!r}, id={self._id!r}, "
+                f"mesh={self._mesh!r}, transform={self._transform!r})")
 
 
 class Light:
     """Stable ID-based reference; never a pointer into a reallocatable array."""
     def __init__(self, scene: Scene3D, index: int):
         self.scene, self.id = scene, index
+
+    @property
+    def direction(self) -> tuple[float, float, float]:
+        return self.scene._handle.light_get(self.id, "direction")
+
+    @direction.setter
+    def direction(self, value: Sequence[float]) -> None:
+        self.scene._handle.light_set(self.id, "direction", tuple(value))
+
+    @property
+    def color(self) -> tuple[float, float, float]:
+        return self.scene._handle.light_get(self.id, "color")
+
+    @color.setter
+    def color(self, value: Sequence[float]) -> None:
+        self.scene._handle.light_set(self.id, "color", tuple(value))
+
+    @property
+    def intensity(self) -> float:
+        return float(self.scene._handle.light_get(self.id, "intensity"))
+
+    @intensity.setter
+    def intensity(self, value: float) -> None:
+        self.scene._handle.light_set(self.id, "intensity", (value,))
+
+    @property
+    def casts_shadows(self) -> bool:
+        return bool(self.scene._handle.light_get(self.id, "casts_shadows"))
+
+    @property
+    def shadow_enabled(self) -> bool:
+        return bool(self.scene._handle.light_get(self.id, "shadow_enabled"))
+
+    @shadow_enabled.setter
+    def shadow_enabled(self, value: bool) -> None:
+        self.scene._handle.light_set(self.id, "shadow_enabled", (1 if value else 0,))
+
+    @property
+    def shadow_zoom(self) -> float:
+        return float(self.scene._handle.light_get(self.id, "shadow_zoom"))
+
+    @shadow_zoom.setter
+    def shadow_zoom(self, value: float) -> None:
+        self.scene._handle.light_set(self.id, "shadow_zoom", (value,))
+
+    def set_pose(self, position: Sequence[float], look_at: Sequence[float]) -> None:
+        """Aim this directional light from position toward look_at."""
+        self.scene._handle.light_set_pose(self.id, tuple(position), tuple(look_at))
 
     def set(self, *, direction: Sequence[float] | None = None,
             color: Sequence[float] | None = None, intensity: float | None = None,
@@ -351,10 +487,18 @@ class Light:
 
 class Scene3D(_Resource):
     ambient = _property("ambient")
+    zbuffer_enabled = _property("zbuffer_enabled", bool)
 
     def __init__(self, *, ambient: Sequence[float] = (0.2, 0.2, 0.2)):
         self._handle = _native.resource(4)
         self.ambient = tuple(ambient)
+
+    def _light_index(self, light: Light | int) -> int:
+        if isinstance(light, Light):
+            if light.scene is not self:
+                raise ValueError("light belongs to a different Scene3D")
+            return light.id
+        return light
 
     def add(self, mesh: Mesh, transform: Transform | None = None, *,
             angular_velocity: Sequence[float] = (0, 0, 0)) -> Instance:
@@ -377,10 +521,37 @@ class Scene3D(_Resource):
         index = self._handle.light(tuple(direction), tuple(color), intensity, shadows)
         return Light(self, index)
 
+    def set_debug_checker(self, enabled: bool, *, tile_px: int = 8, strength: float = 0.3,
+                          color: tuple[int, int, int] = (255, 0, 255)) -> None:
+        """Enable or disable the screen-space debug checker overlay for this scene."""
+        self._handle.debug_checker(enabled, tile_px, strength, tuple(color))
+
+    def set_debug_shadow_vis(self, enabled: bool, *, light: Light | int = 0,
+                             strength: float = 0.5,
+                             lit_color: tuple[int, int, int] = (0, 255, 0),
+                             shadow_color: tuple[int, int, int] = (255, 0, 0)) -> None:
+        """Enable or disable per-triangle shadow visibility visualization."""
+        self._handle.debug_shadow_vis(enabled, self._light_index(light), strength,
+                                      tuple(lit_color), tuple(shadow_color))
+
+    def dump_shadowmap(self, light: Light | int, path: os.PathLike[str] | str) -> None:
+        """Queue a PNG dump of this light's shadow map on the next render of this scene."""
+        self._handle.dump_shadowmap(self._light_index(light), os.fspath(path))
+
 
 class Font(_Resource):
     def __init__(self, directory: os.PathLike[str] | str, *, size: float = 0):
         self._handle = _native.font(os.fspath(directory), size)
+
+    @property
+    def line_height(self) -> float:
+        return float(self._handle.get("line_height"))
+
+    def scaled(self, size: float) -> Font:
+        """Return an independent copy of this font scaled to target line height (px)."""
+        obj = type(self).__new__(type(self))
+        obj._handle = _native.scale_font(self._handle, size)
+        return obj
 
 
 class Text(_Resource):
@@ -395,8 +566,14 @@ class Text(_Resource):
     sine = _property("sine")
     weight = _property("weight")
     outline_width = _property("outline_width")
-    color = _property("color", lambda v: tuple(map(int, v)))
-    outline_color = _property("outline_color", lambda v: tuple(map(int, v)))
+    outline_smooth = _property("outline_smooth")
+    glow_radius = _property("glow_radius")
+    softness = _property("softness")
+    valign = _property("valign", lambda v: TextVAlign(int(v)))
+    orientation = _property("orientation", lambda v: TextOrientation(int(v)))
+    color = _rgba_property("color")
+    outline_color = _rgba_property("outline_color")
+    glow_color = _rgba_property("glow_color")
 
     def __init__(self, font: Font, text: str, *, position: Sequence[float] = (0, 0),
                  color: Color = (255, 255, 255, 255), speed: float = 0,
@@ -407,13 +584,26 @@ class Text(_Resource):
         self.direction = tuple(direction)
         self.speed = speed
 
+    @property
+    def text(self) -> str:
+        return self._handle.get_text()
+
+    @text.setter
+    def text(self, value: str) -> None:
+        self._handle.text(value)
+
     def set_text(self, text: str) -> None:
-        self._handle.text(text)
+        self.text = text
 
     @property
     def dimensions(self) -> tuple[int, int]:
         w, h = self._handle.get("dimensions")
         return int(w), int(h)
+
+    @property
+    def line_extents(self) -> tuple[float, float, float]:
+        top, bottom, height = self._handle.get("line_extents")
+        return float(top), float(bottom), float(height)
 
 
 def _command(op: int, color: Color = (0, 0, 0, 255), params: Sequence[float] = (),
@@ -440,6 +630,16 @@ class _Canvas:
         self._emit(_command(3 if antialias else 2, color, (x0, y0, x1, y1)))
         return self
 
+    def rect(self, x0: int, y0: int, x1: int, y1: int, color: Color):
+        """Fill an inclusive integer rectangle with RGBA alpha blending."""
+        self._emit(_command(10, color, (x0, y0, x1, y1)))
+        return self
+
+    def circle(self, cx: int, cy: int, radius: int, color: Color, *, filled: bool = False):
+        """Draw an integer circle outline or filled disc with RGBA alpha blending."""
+        self._emit(_command(11, color, (cx, cy, radius, 1 if filled else 0)))
+        return self
+
     def polygon(self, points: Sequence[Sequence[float]], color: Color):
         """Fill 3..32 normalized (0..1) polygon vertices with alpha blending."""
         self._emit(_command(4, color, points=points))
@@ -452,19 +652,59 @@ class _Canvas:
         return self
 
     def blit(self, source: Image | Any, *, x: float = 0, y: float = 0,
-             width: int | None = None, height: int | None = None,
-             scale: float = 1, format: str = "RGBA", row_stride: int | None = None):
+             width: float | None = None, height: float | None = None,
+             dst_width: float | None = None, dst_height: float | None = None,
+             scale: float = 1, format: str = "RGBA", row_stride: int | None = None,
+             src_rect: tuple[float, float, float, float] | None = None,
+             sine: tuple[float, float, float] | None = None):
         """Composite an image or synchronously upload and composite a byte buffer.
 
-        For raw buffers, width and height describe the input; scale describes the
-        destination size. Persistent Image objects avoid repeated allocation.
+        For raw buffers, ``width`` and ``height`` describe the input dimensions;
+        ``dst_width``/``dst_height`` or ``scale`` describe the destination size.
+        For ``Image`` sources, ``width``/``height`` or ``dst_width``/``dst_height``
+        set explicit destination dimensions (defaulting to ``scale`` times source size).
+        ``src_rect`` selects a ``(sx, sy, sw, sh)`` source sub-rectangle.
+        ``sine`` applies a 1:1 vertical sine deformation ``(frequency, amplitude, phase_speed)``.
+        Persistent Image objects avoid repeated allocation.
         """
-        if not isinstance(source, Image):
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError("blit scale must be positive and finite")
+        if isinstance(source, Image):
+            if (width is not None and dst_width is not None) or (height is not None and dst_height is not None):
+                raise ValueError("specify either width/height or dst_width/dst_height for Image blit")
+            target_w = dst_width if dst_width is not None else width
+            target_h = dst_height if dst_height is not None else height
+        else:
             if width is None or height is None:
                 raise ValueError("buffer blit requires explicit width and height")
-            source = Image(width, height, source, format=format, row_stride=row_stride)
+            source = Image(int(width), int(height), source, format=format, row_stride=row_stride)
+            target_w, target_h = dst_width, dst_height
+        if sine is not None:
+            if src_rect is not None or scale != 1 or target_w is not None or target_h is not None:
+                raise ValueError("sine blit does not support scaling, destination dimensions, or src_rect")
+            sine_t = tuple(sine)
+            if len(sine_t) != 3:
+                raise ValueError("sine must be a 3-tuple of (frequency, amplitude, phase_speed)")
+            self._emit(_command(9, params=(x, y, sine_t[0], sine_t[1], sine_t[2]), a=source))
+            return self
+        for dim in (target_w, target_h):
+            if dim is not None and (not math.isfinite(dim) or dim <= 0):
+                raise ValueError("blit dimensions must be positive and finite")
+        if src_rect is not None:
+            sr = tuple(src_rect)
+            if len(sr) != 4:
+                raise ValueError("src_rect must be a 4-tuple of (sx, sy, sw, sh)")
+            sx, sy, sw, sh = sr
+            if not all(math.isfinite(v) for v in sr) or sw <= 0 or sh <= 0:
+                raise ValueError("src_rect dimensions must be positive and finite")
+            out_w = sw * scale if target_w is None else target_w
+            out_h = sh * scale if target_h is None else target_h
+            self._emit(_command(6, params=(x, y, out_w, out_h, sx, sy, sw, sh), a=source))
+            return self
         w, h = source.dimensions
-        self._emit(_command(6, params=(x, y, w * scale, h * scale), a=source))
+        out_w = w * scale if target_w is None else target_w
+        out_h = h * scale if target_h is None else target_h
+        self._emit(_command(6, params=(x, y, out_w, out_h), a=source))
         return self
 
     def render(self, scene: Scene3D, camera: Camera):
@@ -732,6 +972,16 @@ class Display:
         self._check()
         return Frame(self, timeout)
 
+    def upload_frame(self, data: Any, *, format: str = "RGBA",
+                     row_stride: int | None = None, timeout: float | None = None) -> None:
+        """Acquire, upload a full RGB/RGBA frame, and submit in one native call."""
+        self._check()
+        if format not in ("RGB", "RGBA"):
+            raise ValueError("format must be RGB or RGBA")
+        channels = len(format)
+        pitch = self.config.width * channels if row_stride is None else row_stride
+        _wait(lambda ms: self._runtime.upload_frame(data, pitch, channels, ms), timeout)
+
     def try_submit(self, draw_list: DrawList, *, time: float = 0) -> bool:
         """Nonblocking/drop-incoming submission; False increments dropped frames.
 
@@ -750,6 +1000,12 @@ class Display:
         """Top-down RGBA copy of the most recently consumed logical image."""
         self.flush(timeout)
         return self._runtime.read()
+
+    def save_snapshot(self, path: os.PathLike[str] | str, *, timeout: float | None = 1) -> None:
+        """Save the most recently consumed logical image as an RGBA PNG file."""
+        data = self.snapshot(timeout=timeout)
+        with Image(self.config.width, self.config.height, data, format="RGBA") as img:
+            img.save(path)
 
     def stats(self) -> dict[str, Any]:
         self._check()
@@ -772,15 +1028,31 @@ class Display:
         return Playback(self, self._generation)
 
     def play_shader(self, path: os.PathLike[str] | str, *, time_scale: float = 1,
-                    overlay: DrawList | None = None) -> Playback:
-        return self._play_file(path, False, False, time_scale, overlay)
+                    fxaa: bool = False, overlay: DrawList | None = None) -> Playback:
+        self._check()
+        self._runtime.play_shader(os.fspath(path), time_scale, fxaa,
+                                  None if overlay is None else overlay._handle)
+        self._generation += 1
+        return Playback(self, self._generation)
 
     def play_video(self, path: os.PathLike[str] | str, *, loop: bool = False,
-                   time_scale: float = 1, overlay: DrawList | None = None) -> Playback:
-        return self._play_file(path, True, loop, time_scale, overlay)
+                   time_scale: float = 1, overlay: DrawList | None = None,
+                   shader: os.PathLike[str] | str | None = None,
+                   fxaa: bool = False) -> Playback:
+        if shader is None:
+            if fxaa:
+                raise ValueError("fxaa requires a shader")
+            return self._play_file(path, True, loop, time_scale, overlay)
+        self._check()
+        self._runtime.play_video_shader(os.fspath(path), os.fspath(shader), loop, time_scale,
+                                        fxaa, None if overlay is None else overlay._handle)
+        self._generation += 1
+        return Playback(self, self._generation)
 
 
 __all__ = ["DisplayConfig", "Display", "Frame", "Image", "DrawList", "Camera", "Transform",
            "Mesh", "Scene3D", "Instance", "Light", "Font", "Text", "Playback", "DrawMode",
-           "PanelOrder", "Mapping", "ToneMapping", "GradientDirection", "Easing", "DisplayState",
-           "Error", "StateError", "BusyError", "UnsupportedError", "capabilities"]
+           "PanelOrder", "Mapping", "OutputMode", "ColorCurve", "ToneMapping",
+           "GradientDirection", "Easing", "DisplayState", "TextVAlign", "TextOrientation",
+           "Error", "StateError", "BusyError", "UnsupportedError",
+           "validate_config", "capabilities"]

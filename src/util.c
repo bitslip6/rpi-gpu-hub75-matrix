@@ -348,6 +348,11 @@ hub75_display_t *hub75_display_new() {
     scene->pwm_bits = 11;
     scene->pwm_lsb_ns = 130;
     scene->color_curve = H75_COLOR_CIE;
+    scene->frame_pause_us = 0;
+    scene->rt_sched = true;
+    scene->pio_oe = false;
+    scene->video_record = false;
+    scene->auto_trim_dark = false;
     scene->panel_order = PANEL_RGB;
     scene->tone_mapper = copy_tone_mapperF;
     scene->brightness = 200;
@@ -1800,11 +1805,14 @@ void configure_gpio(uint32_t *PERIBase, int version) {
         uint32_t *RIOBase = PERIBase + rio_off;
 
         GPIO[pin_num].ctrl = 5;
-        uint8_t slew_rate = 0x15;
-        if (pin_num == PIN_CLK || pin_num == PIN_LATCH) {
-            slew_rate = 0x01; // slower slew rate for clock and latch
+        /* RP1 pad bits: [5:4]=DRIVE (1=4mA), [2]=PDE, [1]=SCHMITT, [0]=SLEWFAST.
+         * Use slow slew + Schmitt trigger on CLK and LATCH to avoid ringing
+         * and prevent 200 MHz RP1 PIO double-triggers on LATCH readback. */
+        uint8_t pad_ctrl = 0x15;
+        if (pin_num == ADDRESS_CLK || pin_num == ADDRESS_STROBE) {
+            pad_ctrl = 0x16;
         }
-        pad[pin_num] = slew_rate;
+        pad[pin_num] = pad_ctrl;
 
         rioSET->OE = 0x01<<pin_num;     // these 2 lines actually set the pin to output mode
         rioSET->Out = 0x01<<pin_num;

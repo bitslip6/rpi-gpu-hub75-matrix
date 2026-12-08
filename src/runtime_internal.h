@@ -21,6 +21,9 @@ struct h75_resource {
             h75_resource **meshes, **transforms;
             vec3 *velocity;
             size_t capacity;
+            bool dump_sm_pending;
+            uint16_t dump_sm_light;
+            char *dump_sm_path;
         } scene;
         sdf_font_t *font;
         struct {
@@ -47,11 +50,13 @@ h75_status h75_list_execute(hub75_display_t *display, h75_resource *list, float 
 /* Optional backend, resolved before any function-table-by-value use. All EGL/
  * decoder handles stay on the producer thread. next returns 1 at EOF. */
 typedef struct h75_media h75_media;
-extern h75_status h75_media_open(h75_media **out, const char *path, bool video, uint32_t w,
-                                 uint32_t h, bool preserve_aspect, bool fxaa,
-                                 const atomic_bool *stop, h75_error *e)
+extern h75_status h75_media_open(h75_media **out, const char *path, const char *shader_path,
+                                 bool video, uint32_t w, uint32_t h, bool preserve_aspect,
+                                 bool fxaa, bool rgb10a2, const atomic_bool *stop, h75_error *e)
     __attribute__((weak));
+extern bool h75_media_is_rgb10a2(const h75_media *m) __attribute__((weak));
 extern int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts,
                           h75_error *e) __attribute__((weak));
+extern h75_status h75_media_rewind(h75_media *m, h75_error *e) __attribute__((weak));
 extern void h75_media_close(h75_media *m) __attribute__((weak));
 #endif

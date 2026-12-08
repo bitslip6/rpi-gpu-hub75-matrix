@@ -9,6 +9,13 @@ static uint64_t clock_value, frequency = 1000000000u, write_ticks;
 static size_t stall_write;
 static uint64_t stall_ticks;
 static size_t writes, cancel_write, reads, cancel_read;
+static bool pio_sim_enabled;
+static bool pio_sim_stalled;
+static unsigned pio_sim_slip_offset;
+static uint64_t pio_oe_end_time;
+static unsigned pio_sim_step;
+static const h75_weighted_rio *pio_sim_scan;
+static size_t pio_in_polls;
 static atomic_bool flag;
 static bool run_value;
 static spsc_semring_t *publish_queue;
@@ -19,6 +26,7 @@ static event events[160000];
 void h75_weighted_rio_test_write(volatile uint32_t *reg, uint32_t value) {
     size_t offset = (size_t)(reg - regs);
     assert(writes < sizeof(events) / sizeof(*events));
+    const uint32_t prev = state;
     if (offset == 0) state = value;
     else if (offset == 0x2000 / 4) state |= value;
     else if (offset == 0x3000 / 4) state &= ~value;
@@ -26,6 +34,26 @@ void h75_weighted_rio_test_write(volatile uint32_t *reg, uint32_t value) {
     clock_value += write_ticks;
     if (stall_write && writes + 1 == stall_write)
         clock_value += stall_ticks;
+    if (pio_sim_enabled) {
+        /* Simulated RP1 PIO: LATCH falling edge launches exact hardware OE LOW pulse. */
+        if ((prev & PIN_LATCH) && !(state & PIN_LATCH)) {
+            assert(pio_sim_scan && pio_sim_step < pio_sim_scan->steps);
+            if (pio_sim_stalled) {
+                /* Stalled at pull block side 1: PIN_OE stays HIGH (blank). */
+                pio_oe_end_time = clock_value;
+                pio_sim_step++;
+            } else {
+                const unsigned idx =
+                    (pio_sim_step + pio_sim_scan->steps - (pio_sim_slip_offset % pio_sim_scan->steps)) %
+                    pio_sim_scan->steps;
+                pio_sim_step++;
+                pio_oe_end_time = clock_value + pio_sim_scan->schedule[idx].exposure_ticks;
+            }
+        }
+        /* While hardware OE is LOW (before pio_oe_end_time), address MUST NOT change! */
+        if (clock_value < pio_oe_end_time)
+            assert(!((prev ^ state) & MASK_ADDRESS));
+    }
     events[writes++] = (event){offset, value, state, clock_value};
     regs[0] = state;
     if (cancel_write && writes == cancel_write)
@@ -37,6 +65,19 @@ void h75_weighted_rio_test_write(volatile uint32_t *reg, uint32_t value) {
             next[i] = 1u << ADDRESS_P0_G1;
         spsc_push_ptr_commit(publish_queue);
     }
+}
+uint32_t h75_weighted_rio_test_read(volatile uint32_t *reg) {
+    size_t offset = (size_t)(reg - regs);
+    assert(offset == 2); /* RIO->In */
+    pio_in_polls++;
+    if (!pio_sim_enabled)
+        return regs[2];
+    /* Hardware PIO pulls PIN_OE HIGH at exact pio_oe_end_time regardless of CPU stalls. */
+    if (clock_value < pio_oe_end_time) {
+        clock_value += 10;
+        return 0;
+    }
+    return PIN_OE;
 }
 uint64_t h75_weighted_rio_test_counter(void) {
     clock_value += 100;
@@ -52,6 +93,13 @@ static void reset(bool value) {
     state = 1u << 31; /* unowned pin must be preserved by full Out writes */
     regs[0] = state;
     writes = reads = cancel_write = cancel_read = 0;
+    pio_sim_enabled = false;
+    pio_sim_stalled = false;
+    pio_sim_slip_offset = 0;
+    pio_oe_end_time = 0;
+    pio_sim_step = 0;
+    pio_sim_scan = NULL;
+    pio_in_polls = 0;
     clock_value = 0; write_ticks = 10;
     stall_write = 0; stall_ticks = 0;
     publish_queue = NULL; publish_write = 0;
@@ -486,10 +534,274 @@ static void queue_boundaries(void) {
         }
 }
 
+static void direct_prepared_scan(h75_output_mode mode) {
+    reset(true);
+    hub75_display_t d = display(16, 4);
+    d.output_mode = mode;
+    d.gamma = 1.0f;
+    d.brightness = 200;
+    d.color_curve = H75_COLOR_CIE;
+    uint32_t addresses[16], blank_addr[16];
+    row_addresses(addresses, 16);
+    h75_weighted_rio scan = {0};
+    assert(h75_weighted_rio_init_direct(&scan, &d, 5, regs, addresses, &flag, true,
+                                        blank_addr) == H75_OK);
+    assert(scan.words == NULL);
+    h75_weighted_lut lut;
+    assert(h75_weighted_lut_build(&d, &lut) == H75_OK);
+    const size_t bytes = (size_t)d.width * d.height * d.stride;
+    uint8_t *image = calloc(bytes, 1);
+    uint32_t *words = NULL;
+    assert(image && posix_memalign((void **)&words, 64, (scan.word_count + 32) * sizeof(uint32_t)) == 0);
+    memset(words, 0, (scan.word_count + 32) * sizeof(uint32_t));
+    for (size_t i = 0; i < bytes; i++)
+        image[i] = (uint8_t)((i * 29u + 7u) & 255u);
+    const bool plane_major = mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    assert(h75_weighted_encode_scan_order(&d, &lut, image, bytes, blank_addr, plane_major,
+                                          NULL, 0, words, scan.word_count) == H75_OK);
+    writes = 0;
+    assert(h75_weighted_rio_cycle_prepared(&scan, words) == H75_OK);
+    assert_blank();
+    /* Temporarily point scan.words at our direct buffer so check_cycle() verifies every bit. */
+    scan.words = words;
+    assert(check_cycle(&scan) > 0);
+    scan.words = NULL;
+    h75_weighted_rio_destroy(&scan);
+    free(words);
+    free(image);
+}
+
+static void pio_oe_cycle_and_stall(h75_output_mode mode) {
+    reset(true);
+    hub75_display_t d = display(16, 4);
+    d.output_mode = mode;
+    d.gamma = 1.0f;
+    d.brightness = 200;
+    d.color_curve = H75_COLOR_CIE;
+    uint32_t addresses[16], blank_addr[16];
+    row_addresses(addresses, 16);
+    h75_weighted_rio scan = {0};
+    assert(h75_weighted_rio_init_direct(&scan, &d, 5, regs, addresses, &flag, true,
+                                        blank_addr) == H75_OK);
+    h75_weighted_rio_set_pio_oe(&scan, true);
+    h75_weighted_lut lut;
+    assert(h75_weighted_lut_build(&d, &lut) == H75_OK);
+    const size_t bytes = (size_t)d.width * d.height * d.stride;
+    uint8_t *image = calloc(bytes, 1);
+    uint32_t *words = NULL;
+    assert(image && posix_memalign((void **)&words, 64, (scan.word_count + 32) * sizeof(uint32_t)) == 0);
+    memset(words, 0, (scan.word_count + 32) * sizeof(uint32_t));
+    for (size_t i = 0; i < bytes; i++)
+        image[i] = (uint8_t)((i * 19u + 5u) & 255u);
+    const bool plane_major = mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    assert(h75_weighted_encode_scan_order(&d, &lut, image, bytes, blank_addr, plane_major,
+                                          NULL, 0, words, scan.word_count) == H75_OK);
+    pio_sim_enabled = true;
+    pio_sim_scan = &scan;
+    /* Inject a 200,000 ns (200 us) OS stall mid-cycle: PIO blanks on time anyway. */
+    stall_write = 120;
+    stall_ticks = 200000;
+    assert(h75_weighted_rio_cycle_prepared(&scan, words) == H75_OK);
+    assert(!scan.pio_desync_detected);
+    assert(pio_sim_step == scan.steps);
+    assert(pio_in_polls >= scan.steps);
+    /* In PIO-OE mode RIO Out must NEVER clear PIN_OE (stays HIGH/blank at all times). */
+    for (size_t i = 0; i < writes; i++)
+        assert(events[i].state & PIN_OE);
+    assert_blank();
+    h75_weighted_rio_destroy(&scan);
+    free(words);
+    free(image);
+}
+
+static void video_record_cycle(h75_output_mode mode, bool pio_oe) {
+    reset(true);
+    hub75_display_t d = display(16, 11);
+    d.output_mode = mode;
+    d.video_record = true;
+    d.gamma = 1.0f;
+    d.brightness = 200;
+    d.color_curve = H75_COLOR_CIE;
+    uint32_t addresses[16], blank_addr[16];
+    row_addresses(addresses, 16);
+    h75_weighted_rio scan = {0};
+    assert(h75_weighted_rio_init_direct(&scan, &d, 5, regs, addresses, &flag, true,
+                                        blank_addr) == H75_OK);
+    assert(scan.steps == 16u * 37u);
+    h75_weighted_rio_set_pio_oe(&scan, pio_oe);
+    h75_weighted_lut lut;
+    assert(h75_weighted_lut_build(&d, &lut) == H75_OK);
+    const size_t bytes = (size_t)d.width * d.height * d.stride;
+    uint8_t *image = calloc(bytes, 1);
+    uint32_t *words = NULL;
+    assert(image && posix_memalign((void **)&words, 64, (scan.word_count + 32) * sizeof(uint32_t)) == 0);
+    memset(words, 0, (scan.word_count + 32) * sizeof(uint32_t));
+    for (size_t i = 0; i < bytes; i++)
+        image[i] = (uint8_t)((i * 23u + 11u) & 255u);
+    const bool plane_major = mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    assert(h75_weighted_encode_scan_order(&d, &lut, image, bytes, blank_addr, plane_major,
+                                          NULL, 0, words, scan.word_count) == H75_OK);
+    /* Verify per-(row, plane) exposure totals match unsplit 130 ns << p exactly. */
+    uint64_t total_by_row_plane[16][11] = {{0}};
+    for (unsigned i = 0; i < scan.steps; i++) {
+        const size_t slot = scan.schedule[i].words_offset / scan.width;
+        const unsigned row = plane_major ? (unsigned)(slot % scan.rows) : (unsigned)(slot / scan.bits);
+        const unsigned plane = plane_major ? (unsigned)(slot / scan.rows) : (unsigned)(slot % scan.bits);
+        assert(row < 16 && plane < 11);
+        total_by_row_plane[row][plane] += scan.schedule[i].exposure_ticks;
+    }
+    for (unsigned r = 0; r < 16; r++)
+        for (unsigned p = 0; p < 11; p++)
+            assert(total_by_row_plane[r][p] == (130ULL << p));
+    if (pio_oe) {
+        pio_sim_enabled = true;
+        pio_sim_scan = &scan;
+    }
+    assert(h75_weighted_rio_cycle_prepared(&scan, words) == H75_OK);
+    assert_blank();
+    if (pio_oe) {
+        assert(pio_sim_step == scan.steps);
+        for (size_t i = 0; i < writes; i++)
+            assert(events[i].state & PIN_OE);
+    }
+    h75_weighted_rio_destroy(&scan);
+    free(words);
+    free(image);
+}
+
+static void auto_trim_lockstep(h75_output_mode mode, bool video_record, bool pio_oe) {
+    reset(true);
+    hub75_display_t d = display(32, 11);
+    d.width = 192;
+    d.panel_width = 64;
+    d.num_chains = 3;
+    d.num_ports = 1;
+    d.height = 64;
+    d.output_mode = mode;
+    d.video_record = video_record;
+    d.auto_trim_dark = true;
+    d.gamma = 1.0f;
+    d.brightness = 64;
+    d.color_curve = H75_COLOR_CIE;
+
+    h75_weighted_trim_plan trim = {0};
+    assert(h75_weighted_compute_trim(&d, &trim) == H75_OK);
+    assert(trim.active_bits == 8);
+
+    uint32_t addresses[32], blank_addr[32];
+    row_addresses(addresses, 32);
+    h75_weighted_rio scan = {0};
+    assert(h75_weighted_rio_init_direct(&scan, &d, 5, regs, addresses, &flag, true,
+                                        blank_addr) == H75_OK);
+    assert(scan.bits == trim.active_bits);
+    assert(scan.word_count == (size_t)trim.active_bits * 32u * 192u);
+    h75_weighted_plane_slice slices[H75_WEIGHTED_MAX_PLANE_SWEEPS];
+    uint32_t slice_count = 0;
+    assert(h75_weighted_build_plane_slices(trim.active_bits, d.pwm_lsb_ns, d.width,
+                                           d.video_record, slices, &slice_count) == H75_OK);
+    assert(scan.steps == 32u * slice_count);
+
+    h75_weighted_rio_set_pio_oe(&scan, pio_oe);
+    h75_weighted_lut lut;
+    assert(h75_weighted_lut_build(&d, &lut) == H75_OK);
+    assert(lut.active_bits == trim.active_bits);
+    const size_t bytes = (size_t)d.width * d.height * d.stride;
+    uint8_t *image = calloc(bytes, 1);
+    uint32_t *words = NULL;
+    assert(image && posix_memalign((void **)&words, 64, (scan.word_count + 32) * sizeof(uint32_t)) == 0);
+    memset(words, 0, (scan.word_count + 32) * sizeof(uint32_t));
+    for (size_t i = 0; i < bytes; i++)
+        image[i] = (uint8_t)((i * 31u + 17u) & 255u);
+    const bool plane_major = mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    assert(h75_weighted_encode_scan_order(&d, &lut, image, bytes, blank_addr, plane_major,
+                                          NULL, 0, words, scan.word_count) == H75_OK);
+    if (pio_oe) {
+        pio_sim_enabled = true;
+        pio_sim_scan = &scan;
+    }
+    assert(h75_weighted_rio_cycle_prepared(&scan, words) == H75_OK);
+    assert_blank();
+    if (pio_oe) {
+        assert(!scan.pio_desync_detected);
+        assert(pio_sim_step == scan.steps);
+        for (size_t i = 0; i < writes; i++)
+            assert(events[i].state & PIN_OE);
+    }
+    h75_weighted_rio_destroy(&scan);
+    free(words);
+    free(image);
+}
+
+static void pio_oe_desync_detection(h75_output_mode mode, bool video_record,
+                                    unsigned slip_offset, bool stalled) {
+    reset(true);
+    hub75_display_t d = display(16, 8);
+    d.output_mode = mode;
+    d.pwm_lsb_ns = 80;
+    d.video_record = video_record;
+    d.gamma = 1.0f;
+    d.brightness = 200;
+    d.color_curve = H75_COLOR_CIE;
+    uint32_t addresses[16], blank_addr[16];
+    row_addresses(addresses, 16);
+    h75_weighted_rio scan = {0};
+    assert(h75_weighted_rio_init_direct(&scan, &d, 5, regs, addresses, &flag, true,
+                                        blank_addr) == H75_OK);
+    assert(scan.pio_check_guard_ticks > scan.pio_check_mid_ticks);
+    h75_weighted_rio_set_pio_oe(&scan, true);
+    h75_weighted_lut lut;
+    assert(h75_weighted_lut_build(&d, &lut) == H75_OK);
+    const size_t bytes = (size_t)d.width * d.height * d.stride;
+    uint8_t *image = calloc(bytes, 1);
+    uint32_t *words = NULL;
+    assert(image && posix_memalign((void **)&words, 64, (scan.word_count + 32) * sizeof(uint32_t)) == 0);
+    memset(words, 0, (scan.word_count + 32) * sizeof(uint32_t));
+    const bool plane_major = mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    assert(h75_weighted_encode_scan_order(&d, &lut, image, bytes, blank_addr, plane_major,
+                                          NULL, 0, words, scan.word_count) == H75_OK);
+    pio_sim_enabled = true;
+    pio_sim_stalled = stalled;
+    pio_sim_slip_offset = slip_offset;
+    pio_sim_scan = &scan;
+    assert(h75_weighted_rio_cycle_prepared(&scan, words) == H75_OK);
+    assert_blank();
+    if (stalled || slip_offset != 0) {
+        assert(scan.pio_desync_detected);
+        /* Must abort cleanly early instead of completing an inverted frame. */
+        assert(pio_sim_step <= scan.steps);
+    } else {
+        assert(!scan.pio_desync_detected);
+        assert(pio_sim_step == scan.steps);
+    }
+    h75_weighted_rio_destroy(&scan);
+    free(words);
+    free(image);
+}
+
 int main(void) {
     duration_math();
     schedule_and_cycle(H75_OUTPUT_WEIGHTED_BCM);
     schedule_and_cycle(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR);
+    direct_prepared_scan(H75_OUTPUT_WEIGHTED_BCM);
+    direct_prepared_scan(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR);
+    pio_oe_cycle_and_stall(H75_OUTPUT_WEIGHTED_BCM);
+    pio_oe_cycle_and_stall(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR);
+    /* In-sync vs phase-slipped vs stalled PIO OE watchdog coverage. */
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM, false, 0, false);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM, false, 1, false);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM, false, 3, false);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM, false, 0, true);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, false, 0, false);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, false, 1, false);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, false, 16, false);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, true, 0, false);
+    pio_oe_desync_detection(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, true, 1, false);
+    video_record_cycle(H75_OUTPUT_WEIGHTED_BCM, false);
+    video_record_cycle(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, false);
+    video_record_cycle(H75_OUTPUT_WEIGHTED_BCM, true);
+    video_record_cycle(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, true);
+    auto_trim_lockstep(H75_OUTPUT_WEIGHTED_BCM, false, false);
+    auto_trim_lockstep(H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR, true, true);
     production_row_delivery();
     cancellation_and_errors(); overlap_deadlines_and_stops(); queue_boundaries();
     puts("Weighted RIO scanner tests passed (RAM only; no pulse timing assertions).");

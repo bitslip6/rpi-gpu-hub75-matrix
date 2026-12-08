@@ -24,11 +24,11 @@ class RuntimeABI(unittest.TestCase):
                                   capture_output=True, text=True, timeout=30)
 
     def test_matching_abi(self):
-        self.assertEqual(h.capabilities()["abi"], 3)
-        self.assertIn("hub75-runtime-3", h.capabilities()["build"])
+        self.assertEqual(h.capabilities()["abi"], 8)
+        self.assertIn("hub75-runtime-8", h.capabilities()["build"])
 
-    def test_abi_2_rejected_at_import(self):
-        result = self.preload("unsigned hub75_runtime_abi(void) { return 2; }", "import hub75gpu")
+    def test_abi_7_rejected_at_import(self):
+        result = self.preload("unsigned hub75_runtime_abi(void) { return 7; }", "import hub75gpu")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ABI", result.stderr)
 

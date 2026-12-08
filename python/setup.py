@@ -90,11 +90,16 @@ class SourceDistribution(sdist):
             shutil.copytree(ROOT / name, dest / name, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("*.o", "*.tmp", "__pycache__"))
         for name in ("examples/runtime.c", "examples/runtime_demo.h",
+                     "examples/runtime_dashboard_metrics.h", "examples/runtime_text.h",
                      "tests/unit/test_runtime.c", "tests/unit/test_sampler.c",
                      "tests/unit/test_weighted_bcm.c", "tests/unit/test_weighted_rio.c",
                      "tests/unit/test_weighted_delivery.c", "tests/unit/test_row_address.c",
                      "tests/unit/test_gpio_affinity.c", "tests/unit/test_legacy_affinity.c",
-                     "tests/unit/fake_gpio_affinity.c", "tests/unit/fake_gpio_affinity.h"):
+                     "tests/unit/fake_gpio_affinity.c", "tests/unit/fake_gpio_affinity.h",
+                     "tests/unit/test_gpio_rt.c", "tests/unit/fake_gpio_rt.c",
+                     "tests/unit/fake_gpio_rt.h",
+                     "tests/unit/test_pio_oe.c", "tests/unit/fake_pio_oe.c",
+                     "tests/unit/fake_pio_oe.h"):
             target = dest / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, target)

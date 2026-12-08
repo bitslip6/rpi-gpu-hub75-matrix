@@ -51,6 +51,8 @@
 #include "lowlevel.h"
 #include "weighted_rio.h"
 #include "gpio_lock.h"
+#include "gpio_rt.h"
+#include "pio_oe.h"
 
 
 // delay execution for a number of cycles
@@ -378,8 +380,30 @@ static void *legacy_weighted_run(const hub75_display_t *scene, int model) {
     h75_status status = h75_weighted_rio_init(&scan, scene, model,
         map + RIO5_OFFSET, addresses, &scene->do_render, true);
     const uint32_t *held = NULL;
+    h75_gpio_rt_state rt_state = {0};
+    h75_pio_oe pio_oe = {.fd = -1, .sm = -1};
+    bool pio_started = false;
     if (status != H75_OK)
         goto done;
+    h75_weighted_trim_plan trim = {0};
+    status = h75_weighted_compute_trim(scene, &trim);
+    if (status != H75_OK)
+        goto done;
+    const bool plane_major = scene->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
+    if (scene->pio_oe) {
+        char pio_msg[512] = {0};
+        status = h75_pio_oe_start(&pio_oe, scene->width, rows, scan.bits,
+                                  scene->pwm_lsb_ns, plane_major, scene->video_record,
+                                  pio_msg, sizeof(pio_msg));
+        if (status != H75_OK) {
+            printf("%s\n", pio_msg[0] ? pio_msg : "PIO hardware OE startup failed");
+            goto done;
+        }
+        pio_started = true;
+        h75_weighted_rio_set_pio_oe(&scan, true);
+    }
+    h75_gpio_rt_apply(scene->rt_sched, H75_GPIO_RT_DEFAULT_PRIO, scene->rt_sched,
+                      scene->frame_pause_us, trim.est_cycle_us, &rt_state);
     uint64_t completed_cycles = 0;
     struct timespec report_start;
     clock_gettime(CLOCK_MONOTONIC, &report_start);
@@ -392,6 +416,36 @@ static void *legacy_weighted_run(const hub75_display_t *scene, int model) {
         status = h75_weighted_rio_cycle(&scan);
         if (status != H75_OK)
             break;
+        if (pio_started) {
+            const int ferr = atomic_load_explicit(&pio_oe.feeder_errno, memory_order_acquire);
+            if ((scan.pio_desync_detected || ferr) && atomic_load(&scene->do_render)) {
+                char resync_msg[512] = {0};
+                h75_weighted_rio_blank(&scan);
+                h75_status rst = h75_pio_oe_resync(&pio_oe, scene->width, rows, scan.bits,
+                                                   scene->pwm_lsb_ns, plane_major,
+                                                   scene->video_record,
+                                                   resync_msg, sizeof(resync_msg));
+                if (rst == H75_OK) {
+                    fprintf(stderr,
+                            "[hub75] notice: PIO OE phase slip/%s detected; resynchronized "
+                            "(count=%llu)\n",
+                            ferr ? "DMA error" : "underrun",
+                            (unsigned long long)atomic_load_explicit(&pio_oe.resyncs,
+                                                                     memory_order_relaxed));
+                    scan.pio_desync_detected = false;
+                    continue;
+                }
+                fprintf(stderr,
+                        "[hub75] warning: PIO OE resync failed (%s); falling back to RIO-SW OE\n",
+                        resync_msg[0] ? resync_msg : "PIO error");
+                h75_weighted_rio_set_pio_oe(&scan, false);
+                scan.pio_desync_detected = false;
+                pio_started = false;
+                continue;
+            }
+        }
+        if (scene->frame_pause_us && atomic_load(&scene->do_render))
+            h75_gpio_blank_pause(scene->frame_pause_us);
         /* A refresh statistic is one full weighted cycle, repeats included. */
         completed_cycles++;
         if (scene->show_fps && completed_cycles >= 128) {
@@ -410,8 +464,12 @@ done:
                   !(status == H75_TIMEOUT && !atomic_load(&scene->do_render));
     if (failed)
         printf("weighted RIO scanner failed (%d)\n", status);
+    h75_weighted_rio_blank(&scan);
+    if (pio_started)
+        h75_pio_oe_stop(&pio_oe);
     h75_weighted_rio_destroy(&scan);
     legacy_scan_release(map, scene, true, NULL, held);
+    h75_gpio_rt_restore(&rt_state);
     close(lock_fd);
     return failed ? &legacy_scan_failed : NULL;
 }

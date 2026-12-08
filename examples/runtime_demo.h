@@ -234,11 +234,23 @@ static void runtime_demo_dashboard_update(runtime_demo_dashboard *d, h75_runtime
     const bool weighted = h75_output_is_weighted(c->output_mode);
     const char *mode = c->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR ? "weighted-bcm (plane-major)" :
                        weighted ? "weighted-bcm" : "equal-slot";
-    RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Output {} |  {} |  curve {}  |  {} bits",
-        runtime_demo_fixed("%-9s", c->offscreen ? "offscreen" : "GPIO"),
-        runtime_demo_fixed("%-12s", mode),
-        runtime_demo_fixed("%s", c->color_curve == H75_COLOR_CIE ? "CIE" : "gamma"),
-        runtime_demo_fixed("%u", weighted ? c->pwm_bits : c->bit_depth));
+    if (weighted) {
+        const uint32_t active_bits = stats.active_pwm_bits ? stats.active_pwm_bits : c->pwm_bits;
+        RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED,
+            "Output {} |  {} |  curve {}  |  {} bits (active bits {}/{})",
+            runtime_demo_fixed("%-9s", c->offscreen ? "offscreen" : "GPIO"),
+            runtime_demo_fixed("%-12s", mode),
+            runtime_demo_fixed("%s", c->color_curve == H75_COLOR_CIE ? "CIE" : "gamma"),
+            runtime_demo_fixed("%u", c->pwm_bits),
+            runtime_demo_fixed("%u", active_bits),
+            runtime_demo_fixed("%u", c->pwm_bits));
+    } else {
+        RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Output {} |  {} |  curve {}  |  {} bits",
+            runtime_demo_fixed("%-9s", c->offscreen ? "offscreen" : "GPIO"),
+            runtime_demo_fixed("%-12s", mode),
+            runtime_demo_fixed("%s", c->color_curve == H75_COLOR_CIE ? "CIE" : "gamma"),
+            runtime_demo_fixed("%u", c->bit_depth));
+    }
     RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Brightness {}/254  |  playback speed {}x",
         runtime_demo_fixed("%u", c->brightness), runtime_demo_fixed("%.3g", (double)speed));
     RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Dither temporal {}  |  spatial {}{}",
@@ -260,6 +272,16 @@ static void runtime_demo_dashboard_update(runtime_demo_dashboard *d, h75_runtime
             runtime_demo_fixed("%7.1f", (double)((float)scanned * hz)),
             runtime_demo_fixed("%.3f", (double)cycle),
             runtime_demo_fixed("%.1f", (double)((float)mapped * hz)));
+        RUNTIME_FIELDS(d, stats.rt_active ? RUNTIME_STYLE_GOOD : RUNTIME_STYLE_MUTED,
+            "Scanner RT {}  |  mlock {}  |  OE {}  |  video-rec {}  |  trim {}  |  blank pause {} us",
+            runtime_demo_fixed("%s", stats.rt_active ? "FIFO" : "default"),
+            runtime_demo_fixed("%s", stats.mem_locked ? "locked" : "unlocked"),
+            stats.pio_oe_active && stats.pio_dma_underruns
+                ? runtime_demo_fixed("PIO-DMA(u=%" PRIu64 ")", stats.pio_dma_underruns)
+                : runtime_demo_fixed("%s", stats.pio_oe_active ? "PIO-DMA" : "RIO-SW"),
+            runtime_demo_fixed("%s", c->video_record ? "on" : "off"),
+            runtime_demo_fixed("%s", c->auto_trim_dark ? "on" : "off"),
+            runtime_demo_fixed("%u", c->frame_pause_us));
     }
     RUNTIME_FIELDS(d, RUNTIME_STYLE_ACCENT, "CPU {}% (2s avg; 100% = 1 core)  |  RSS {}",
         runtime_demo_fixed("%6.1f", (double)cpu_percent), runtime_demo_fixed("%s", memory));
@@ -307,6 +329,19 @@ static int runtime_demo_argument_error(const char *option, const char *value) {
     return 2;
 }
 
+static bool runtime_demo_has_shader_ext(const char *path) {
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    const char *extension = strrchr(name, '.');
+    static const char *const shaders[] = {".glsl", ".frag", ".fs"};
+    if (!extension)
+        return false;
+    for (size_t i = 0; i < sizeof(shaders) / sizeof(shaders[0]); ++i)
+        if (!strcasecmp(extension, shaders[i]))
+            return true;
+    return false;
+}
+
 /* Inspect only the final path component, not dots in parent directories. */
 static int runtime_demo_file_type(const char *path, bool *video) {
     const char *name = strrchr(path, '/');
@@ -345,7 +380,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
     float speed = 1.f;
     bool ports_set = false, chains_set = false, verbose = false, speed_set = false,
          lines_set = false;
-    const char *dump = NULL, *media = NULL;
+    const char *dump = NULL, *media = NULL, *video_shader = NULL;
     runtime_text_options text_options = runtime_text_defaults();
     bool video = false, loop = false, retained = false, upload = false, scene = false,
          shadows = false, shader_fxaa = false, shader_aa_set = false;
@@ -363,6 +398,22 @@ static int hub75_runtime_demo(int argc, char **argv) {
         }
         if (!strcmp(argv[i], "--offscreen")) {
             c.offscreen = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--no-rt")) {
+            c.rt_sched = false;
+            continue;
+        }
+        if (!strcmp(argv[i], "--pio-oe")) {
+            c.pio_oe = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--video-record")) {
+            c.video_record = true;
+            continue;
+        }
+        if (!strcmp(argv[i], "--auto-trim-dark")) {
+            c.auto_trim_dark = true;
             continue;
         }
         if (!strcmp(argv[i], "--quant-dither") || !strcmp(argv[i], "-q")) {
@@ -397,6 +448,17 @@ static int hub75_runtime_demo(int argc, char **argv) {
                 return 2;
             continue;
         }
+        if (!strcmp(argv[i], "--video-shader")) {
+            if (++i >= argc || !argv[i][0] || !strncmp(argv[i], "--", 2))
+                return runtime_demo_argument_error("--video-shader", NULL);
+            if (!runtime_demo_has_shader_ext(argv[i])) {
+                fprintf(stderr, "runtime: --video-shader requires a GLSL shader "
+                                "(.glsl, .frag, .fs), got '%s'\n", argv[i]);
+                return 2;
+            }
+            video_shader = argv[i];
+            continue;
+        }
         if (!strcmp(argv[i], "--dump")) {
             if (++i >= argc)
                 return runtime_demo_argument_error("--dump", NULL);
@@ -415,6 +477,17 @@ static int hub75_runtime_demo(int argc, char **argv) {
                  "--output-mode weighted-bcm-plane-major|weighted-bcm|bcm|equal-slot\n"
                  "  Default: weighted-bcm-plane-major; weighted-bcm and bcm select row-major.\n"
                  "  --pwm-bits N --pwm-lsb-ns N (weighted modes, same pulse weights)\n"
+                 "  --frame-pause-us N (optional blanked pause after each weighted cycle, 0..50000; default 0)\n"
+                 "  --no-rt (disable best-effort SCHED_FIFO + mlockall on weighted GPIO scanner)\n"
+                 "  --pio-oe (Pi 5 RP1 PIO DMA hardware-timed PIN_OE pulses for weighted modes; default off)\n"
+                 "    Uses /dev/pio0 (non-root via 'gpio' group); compare with/without --pio-oe for before/after.\n"
+                 "  --video-record (split/interleave MSB planes into evenly-weighted sub-frames for flicker-free\n"
+                 "    camera recording; weighted modes only; default off)\n"
+                 "  --auto-trim-dark (duty-compensated trimming of guaranteed-zero upper bitplanes at low\n"
+                 "    brightness to raise refresh rate while preserving visual brightness; weighted modes only;\n"
+                 "    default off)\n"
+                 "  Note: SCHED_FIFO/mlockall run non-root when CAP_SYS_NICE/CAP_IPC_LOCK (or rtprio/memlock\n"
+                 "  ulimits) are granted; otherwise a startup notice is printed and output continues normally.\n"
                  "--color-curve cie|gamma (default cie) --gamma N (weighted GPIO requires Pi 5 RIO)\n"
                  "--seconds N|-1|forever (default forever) --frames N --warmup N --lines N --dump rgba.bin\n"
                  "-v, --verbose (live runtime dashboard on stderr, updates every 500 ms)\n"
@@ -440,6 +513,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
                  "--file PATH [--loop] (GPU build only; type selected by extension, case-insensitive)\n"
                  "  Shader: .glsl .frag .fs; --shader-aa off|fxaa (default off)\n"
                  "  Video: .mp4 .m4v .mkv .webm .mov .avi .mpg .mpeg .ts\n"
+                 "  --video-shader PATH (apply a GLSL shader to video frames on iChannel0; supports --shader-aa)\n"
                  "  --loop repeats video playback");
             return 0;
         }
@@ -542,6 +616,13 @@ static int hub75_runtime_demo(int argc, char **argv) {
             c.pwm_bits = (uint32_t)value;
         else if (!strcmp(option, "--pwm-lsb-ns"))
             c.pwm_lsb_ns = (uint32_t)value;
+        else if (!strcmp(option, "--frame-pause-us")) {
+            if (value > 50000) {
+                fprintf(stderr, "runtime: --frame-pause-us must be in 0..50000 (got '%s')\n", argv[i]);
+                return 2;
+            }
+            c.frame_pause_us = (uint32_t)value;
+        }
         else if (!strcmp(option, "--queue-depth"))
             c.queue_depth = (uint32_t)value;
         else if (!strcmp(option, "--frames")) {
@@ -564,12 +645,31 @@ static int hub75_runtime_demo(int argc, char **argv) {
                         "weighted-bcm supports spatial dithering only\n");
         return 2;
     }
+    if (c.pio_oe && !h75_output_is_weighted(c.output_mode)) {
+        fprintf(stderr, "runtime: --pio-oe requires a weighted output mode "
+                        "(weighted-bcm or weighted-bcm-plane-major)\n");
+        return 2;
+    }
+    if (c.video_record && !h75_output_is_weighted(c.output_mode)) {
+        fprintf(stderr, "runtime: --video-record requires a weighted output mode "
+                        "(weighted-bcm or weighted-bcm-plane-major)\n");
+        return 2;
+    }
+    if (c.auto_trim_dark && !h75_output_is_weighted(c.output_mode)) {
+        fprintf(stderr, "runtime: --auto-trim-dark requires a weighted output mode "
+                        "(weighted-bcm or weighted-bcm-plane-major)\n");
+        return 2;
+    }
     if (speed_set && !media) {
         fprintf(stderr, "runtime: --speed requires --file\n");
         return 2;
     }
-    if (shader_aa_set && (!media || video)) {
-        fprintf(stderr, "runtime: --shader-aa requires --file with a GLSL shader\n");
+    if (video_shader && (!media || !video)) {
+        fprintf(stderr, "runtime: --video-shader requires --file with a video\n");
+        return 2;
+    }
+    if (shader_aa_set && (!media || (video && !video_shader))) {
+        fprintf(stderr, "runtime: --shader-aa requires --file with a GLSL shader (or --video-shader)\n");
         return 2;
     }
     if (upload && (retained || media)) {
@@ -708,7 +808,10 @@ static int hub75_runtime_demo(int argc, char **argv) {
     h75_stats before = {0}, after = {0};
     runtime_demo_dashboard_begin(&dashboard, verbose, r);
     if (media || retained) {
-        if (shader_fxaa)
+        if (video_shader)
+            s = h75_runtime_play_video_shader(r, media, video_shader, loop, speed, shader_fxaa,
+                                              overlay, &e);
+        else if (shader_fxaa)
             s = h75_runtime_play_shader(r, media, speed, true, overlay, &e);
         else if (media)
             s = h75_runtime_play_file(r, media, video, loop, speed, overlay, &e);

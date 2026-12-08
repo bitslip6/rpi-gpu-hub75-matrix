@@ -100,7 +100,7 @@ INSTALL_HEADERS = include/weighted_bcm.h include/hub75gpu.h include/hub75_runtim
 # (BUILDDIR set per BUILD above)
 
 # Sources
-SRC_COMMON = src/util.c src/spsc.c src/lowlevel.c src/pixels.c src/rpihub75.c src/api.c src/scene.c src/transformers.c src/3d.c src/gradient.c src/text_sdf.c src/functions.c src/compositor.c src/runtime.c src/render_commands.c src/weighted_bcm.c src/weighted_rio.c src/gpio_lock.c src/row_address.c src/gpio_affinity.c src/legacy_scan.c
+SRC_COMMON = src/util.c src/spsc.c src/lowlevel.c src/pixels.c src/rpihub75.c src/api.c src/scene.c src/transformers.c src/3d.c src/gradient.c src/text_sdf.c src/functions.c src/compositor.c src/runtime.c src/render_commands.c src/weighted_bcm.c src/weighted_rio.c src/gpio_lock.c src/row_address.c src/gpio_affinity.c src/gpio_rt.c src/pio_oe.c src/rio_scan.c src/legacy_scan.c
 SRC_GPU    = src/gpu.c src/video.c src/runtime_media.c
 
 # Library names
@@ -294,7 +294,7 @@ run: example
 	./example -h || true
 
 # Native library tests are pin-free, but exercise ARM SIMD on an ARM64 runner.
-test: test-runtime-dashboard test-gpio-affinity test-legacy-affinity test-runtime test-rio-scan test-compositor-sine test-row-address test-weighted-bcm test-weighted-rio test-weighted-delivery test-sampler test-video-fit
+test: test-runtime-dashboard test-gpio-affinity test-gpio-rt test-pio-oe test-legacy-affinity test-runtime test-rio-scan test-compositor-sine test-row-address test-weighted-bcm test-weighted-rio test-weighted-delivery test-sampler test-video-fit
 
 # Portable host/controller tests: fake files, RAM registers and synthetic tools.
 # These do not load the display library or change the host configuration.
@@ -323,24 +323,40 @@ example-runtime: check-libs $(BUILDDIR)/example_runtime
 AFFINITY_TEST_SOURCES = src/gpio_affinity.c tests/unit/fake_gpio_affinity.c
 AFFINITY_TEST_DEPS = $(AFFINITY_TEST_SOURCES) include/gpio_affinity.h tests/unit/fake_gpio_affinity.h
 AFFINITY_TEST_FLAGS = -UNDEBUG -DH75_AFFINITY_TESTING -Itests/unit
+RT_TEST_SOURCES = src/gpio_rt.c tests/unit/fake_gpio_rt.c
+RT_TEST_DEPS = $(RT_TEST_SOURCES) include/gpio_rt.h tests/unit/fake_gpio_rt.h
+RT_TEST_FLAGS = -DH75_RT_TESTING
+PIO_TEST_SOURCES = src/pio_oe.c tests/unit/fake_pio_oe.c
+PIO_TEST_DEPS = $(PIO_TEST_SOURCES) include/pio_oe.h tests/unit/fake_pio_oe.h
+PIO_TEST_FLAGS = -DH75_PIO_OE_TESTING
 
 $(BUILDDIR)/test_gpio_affinity: tests/unit/test_gpio_affinity.c $(AFFINITY_TEST_DEPS) | $(BUILDDIR)
 	$(Q)$(CC) $(CFLAGS) $(AFFINITY_TEST_FLAGS) -o $@ $< $(AFFINITY_TEST_SOURCES) $(LDLIBS_COMMON)
 
+$(BUILDDIR)/test_gpio_rt: tests/unit/test_gpio_rt.c $(RT_TEST_DEPS) | $(BUILDDIR)
+	$(Q)$(CC) $(CFLAGS) -UNDEBUG $(RT_TEST_FLAGS) -Itests/unit -o $@ $< $(RT_TEST_SOURCES) $(LDLIBS_COMMON)
+
+$(BUILDDIR)/test_pio_oe: tests/unit/test_pio_oe.c $(PIO_TEST_DEPS) src/weighted_bcm.c include/weighted_bcm.h | $(BUILDDIR)
+	$(Q)$(CC) $(CFLAGS) -fno-fast-math -UNDEBUG $(PIO_TEST_FLAGS) -Itests/unit -o $@ $< $(PIO_TEST_SOURCES) src/weighted_bcm.c $(LDLIBS_COMMON)
+
 # Compile the real scanner dispatch and lifecycle with RAM GPIO/fake affinity.
-$(BUILDDIR)/test_legacy_affinity: tests/unit/test_legacy_affinity.c src/rpihub75.c src/legacy_scan.c $(AFFINITY_TEST_DEPS) $(LIB_NO_GPU)
-	$(Q)$(CC) $(CFLAGS) $(AFFINITY_TEST_FLAGS) -L$(dir $(LIB_NO_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -Wl,--wrap=munmap -o $@ $< src/rpihub75.c src/legacy_scan.c $(AFFINITY_TEST_SOURCES) \
+$(BUILDDIR)/test_legacy_affinity: tests/unit/test_legacy_affinity.c src/rpihub75.c src/legacy_scan.c $(AFFINITY_TEST_DEPS) $(RT_TEST_DEPS) $(PIO_TEST_DEPS) $(LIB_NO_GPU)
+	$(Q)$(CC) $(CFLAGS) $(AFFINITY_TEST_FLAGS) $(RT_TEST_FLAGS) $(PIO_TEST_FLAGS) -L$(dir $(LIB_NO_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -Wl,--wrap=munmap -o $@ $< src/rpihub75.c src/legacy_scan.c $(AFFINITY_TEST_SOURCES) $(RT_TEST_SOURCES) $(PIO_TEST_SOURCES) \
 		-l$(LIB_BASENAME)$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_PNG) $(LDLIBS_JPEG)
 
-.PHONY: test-gpio-affinity test-legacy-affinity
+.PHONY: test-gpio-affinity test-gpio-rt test-pio-oe test-legacy-affinity
 test-gpio-affinity: $(BUILDDIR)/test_gpio_affinity
+	$(Q)./$<
+test-gpio-rt: $(BUILDDIR)/test_gpio_rt
+	$(Q)./$<
+test-pio-oe: $(BUILDDIR)/test_pio_oe
 	$(Q)./$<
 test-legacy-affinity: $(BUILDDIR)/test_legacy_affinity
 	$(Q)./$<
 
-$(BUILDDIR)/test_runtime: tests/unit/test_runtime.c src/runtime.c $(LIB_NO_GPU) include/hub75_runtime.h $(AFFINITY_TEST_DEPS)
+$(BUILDDIR)/test_runtime: tests/unit/test_runtime.c src/runtime.c $(LIB_NO_GPU) include/hub75_runtime.h $(AFFINITY_TEST_DEPS) $(RT_TEST_DEPS) $(PIO_TEST_DEPS)
 	@echo "[CC ] $@ (pin-free runtime)"
-	$(Q)$(CC) $(CFLAGS) -fno-fast-math $(AFFINITY_TEST_FLAGS) -DH75_TESTING -L$(dir $(LIB_NO_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -Wl,--wrap=configure_gpio -o $@ $< src/runtime.c $(AFFINITY_TEST_SOURCES) \
+	$(Q)$(CC) $(CFLAGS) -fno-fast-math $(AFFINITY_TEST_FLAGS) $(RT_TEST_FLAGS) $(PIO_TEST_FLAGS) -DH75_TESTING -L$(dir $(LIB_NO_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -Wl,--wrap=configure_gpio -o $@ $< src/runtime.c $(AFFINITY_TEST_SOURCES) $(RT_TEST_SOURCES) $(PIO_TEST_SOURCES) \
 		-l$(LIB_BASENAME)$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_PNG) $(LDLIBS_JPEG)
 
 test-runtime: $(BUILDDIR)/test_runtime

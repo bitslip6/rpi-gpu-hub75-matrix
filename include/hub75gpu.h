@@ -299,6 +299,11 @@ typedef struct hub75_display {
     uint32_t pwm_bits; /* 1..11; default 11 */
     uint32_t pwm_lsb_ns; /* positive requested exposure; default 130; best effort */
     h75_color_curve color_curve; /* CIE by default; GAMMA uses gamma */
+    uint32_t frame_pause_us; /* optional blanked pause after each weighted cycle (0..50000) */
+    bool rt_sched; /* best-effort SCHED_FIFO + mlockall on physical weighted scanner */
+    bool pio_oe; /* optional Pi 5 RP1 PIO DMA hardware-timed PIN_OE pulse */
+    bool video_record; /* split/interleave MSB planes for flicker-free camera recording */
+    bool auto_trim_dark; /* duty-compensated trimming of guaranteed-zero top planes at low brightness */
 
     /** @brief brightness level (0-255) */
     uint8_t brightness;
