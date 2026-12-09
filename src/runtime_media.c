@@ -33,7 +33,11 @@ struct h75_media {
     EGLContext context;
     EGLSurface surface;
     GLuint program, texture, fbo, vbo, channels[4];
-    GLuint fxaa_program, fxaa_fbo, fxaa_color;
+    GLuint post_program, post_fbo, post_color;
+    GLuint bloom_thresh_program, bloom_blur_program;
+    GLuint bloom_tex[2], bloom_fbo[2];
+    GLint bloom_blur_src_loc, bloom_blur_dir_loc;
+    uint32_t bloom_w, bloom_h;
     GLint time_loc, global_time_loc, delta_loc, frame_loc, channel_time0_loc;
     uint8_t *pixels, *video_rgba;
     char *video_path;
@@ -90,9 +94,9 @@ static char *read_shader(const char *path, h75_error *e) {
     }
     return src;
 }
-static GLuint compile(const char *src, GLenum type, h75_error *e) {
+static GLuint compile_parts(const char *const *srcs, GLsizei count, GLenum type, h75_error *e) {
     GLuint shader = glCreateShader(type);
-    glShaderSource(shader, 1, &src, NULL);
+    glShaderSource(shader, count, srcs, NULL);
     glCompileShader(shader);
     GLint ok = 0;
     glGetShaderiv(shader, GL_COMPILE_STATUS, &ok);
@@ -104,6 +108,9 @@ static GLuint compile(const char *src, GLenum type, h75_error *e) {
         return 0;
     }
     return shader;
+}
+static GLuint compile(const char *src, GLenum type, h75_error *e) {
+    return compile_parts(&src, 1, type, e);
 }
 static GLuint link_program(GLuint vs, GLuint fs, h75_error *e) {
     GLuint program = glCreateProgram();
@@ -122,13 +129,26 @@ static GLuint link_program(GLuint vs, GLuint fs, h75_error *e) {
     return program;
 }
 
-/* Compact FXAA: estimate the edge direction from diagonal luma, then choose
- * between two directional blends based on the local luma range. Skip that
- * work away from contrast edges. Cap the span for small LED matrices. */
-static const char fxaa_fragment[] =
+/* Shared fullscreen triangle vertex shader for GPU post-processing passes. */
+static const char post_vertex[] =
     "#version 310 es\n"
     "precision mediump float;\n"
+    "void main() {\n"
+    "    vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
+    "    gl_Position = vec4(p * 4.0 - 1.0, 0.0, 1.0);\n"
+    "}\n";
+
+/* Compact FXAA: estimate the edge direction from diagonal luma, then choose
+ * between two directional blends based on the local luma range. Skip that
+ * work away from contrast edges. Cap the span for small LED matrices.
+ * Optionally fuses the upsampled bloom composite in the same full-res pass. */
+static const char fxaa_body[] =
+    "precision mediump float;\n"
     "uniform mediump sampler2D source;\n"
+    "#ifdef WITH_BLOOM\n"
+    "uniform mediump sampler2D bloom_tex;\n"
+    "uniform float bloom_strength;\n"
+    "#endif\n"
     "uniform vec2 texel;\n"
     "out vec4 color;\n"
     "float luma(vec3 rgb) { return dot(rgb, vec3(0.299, 0.587, 0.114)); }\n"
@@ -142,68 +162,212 @@ static const char fxaa_fragment[] =
     "    float mid = luma(center.rgb);\n"
     "    float lo = min(mid, min(min(nw, ne), min(sw, se)));\n"
     "    float hi = max(mid, max(max(nw, ne), max(sw, se)));\n"
+    "    vec3 rgb;\n"
     "    if (hi - lo < max(1.0 / 32.0, hi * 0.125)) {\n"
-    "        color = center;\n"
-    "        return;\n"
+    "        rgb = center.rgb;\n"
+    "    } else {\n"
+    "        vec2 dir = vec2((sw + se) - (nw + ne), (ne + se) - (nw + sw));\n"
+    "        float reduce = max((nw + ne + sw + se) * (0.25 / 8.0), 1.0 / 128.0);\n"
+    "        dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -4.0, 4.0) * texel;\n"
+    "        vec3 a = 0.5 * (textureLod(source, uv - dir / 6.0, 0.0).rgb\n"
+    "                      + textureLod(source, uv + dir / 6.0, 0.0).rgb);\n"
+    "        vec3 b = 0.5 * a + 0.25 * (textureLod(source, uv - dir * 0.5, 0.0).rgb\n"
+    "                                 + textureLod(source, uv + dir * 0.5, 0.0).rgb);\n"
+    "        float lb = luma(b);\n"
+    "        rgb = lb < lo || lb > hi ? a : b;\n"
     "    }\n"
-    "    vec2 dir = vec2((sw + se) - (nw + ne), (ne + se) - (nw + sw));\n"
-    "    float reduce = max((nw + ne + sw + se) * (0.25 / 8.0), 1.0 / 128.0);\n"
-    "    dir = clamp(dir / (min(abs(dir.x), abs(dir.y)) + reduce), -4.0, 4.0) * texel;\n"
-    "    vec3 a = 0.5 * (textureLod(source, uv - dir / 6.0, 0.0).rgb\n"
-    "                  + textureLod(source, uv + dir / 6.0, 0.0).rgb);\n"
-    "    vec3 b = 0.5 * a + 0.25 * (textureLod(source, uv - dir * 0.5, 0.0).rgb\n"
-    "                             + textureLod(source, uv + dir * 0.5, 0.0).rgb);\n"
-    "    float lb = luma(b);\n"
-    "    color = vec4(lb < lo || lb > hi ? a : b, center.a);\n"
+    "#ifdef WITH_BLOOM\n"
+    "    rgb = clamp(rgb + texture(bloom_tex, uv).rgb * bloom_strength, 0.0, 1.0);\n"
+    "#endif\n"
+    "    color = vec4(rgb, center.a);\n"
     "}\n";
 
-static h75_status fxaa_open(h75_media *m, h75_error *e) {
-    static const char vertex[] =
-        "#version 310 es\n"
-        "precision mediump float;\n"
-        "void main() {\n"
-        "    vec2 p = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));\n"
-        "    gl_Position = vec4(p * 4.0 - 1.0, 0.0, 1.0);\n"
-        "}\n";
-    GLuint vs = compile(vertex, GL_VERTEX_SHADER, e);
-    GLuint fs = vs ? compile(fxaa_fragment, GL_FRAGMENT_SHADER, e) : 0;
-    if (fs)
-        m->fxaa_program = link_program(vs, fs, e);
-    glDeleteShader(vs);
-    glDeleteShader(fs);
-    if (!m->fxaa_program)
+/* Half-res 2x2 per-texel bright-pass extraction. Thresholding each full-res
+ * sample before averaging preserves single-pixel highlights and thin neon
+ * lines; using max(r, g, b) lets saturated primaries bloom as strongly as white. */
+static const char bloom_thresh_fragment[] =
+    "#version 310 es\n"
+    "precision mediump float;\n"
+    "uniform mediump sampler2D source;\n"
+    "uniform vec2 half_texel;\n"
+    "uniform vec2 texel;\n"
+    "uniform float threshold;\n"
+    "out vec4 color;\n"
+    "vec3 extract_bright(vec3 rgb) {\n"
+    "    float peak = max(rgb.r, max(rgb.g, rgb.b));\n"
+    "    float w = threshold <= 0.0\n"
+    "        ? 1.0\n"
+    "        : smoothstep(max(0.0, threshold - 0.20), min(1.0, threshold + 0.20), peak);\n"
+    "    return rgb * w;\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 uv = gl_FragCoord.xy * half_texel;\n"
+    "    vec2 o = 0.5 * texel;\n"
+    "    vec3 sum = extract_bright(texture(source, uv + vec2(-o.x, -o.y)).rgb)\n"
+    "             + extract_bright(texture(source, uv + vec2( o.x, -o.y)).rgb)\n"
+    "             + extract_bright(texture(source, uv + vec2(-o.x,  o.y)).rgb)\n"
+    "             + extract_bright(texture(source, uv + vec2( o.x,  o.y)).rgb);\n"
+    "    color = vec4(sum * 0.25, 1.0);\n"
+    "}\n";
+
+/* 9-tap separable Gaussian blur using 5 hardware-linear texture fetches. */
+static const char bloom_blur_fragment[] =
+    "#version 310 es\n"
+    "precision mediump float;\n"
+    "uniform mediump sampler2D source;\n"
+    "uniform vec2 half_texel;\n"
+    "uniform vec2 dir;\n"
+    "out vec4 color;\n"
+    "void main() {\n"
+    "    vec2 uv = gl_FragCoord.xy * half_texel;\n"
+    "    vec2 d1 = dir * 1.38461538;\n"
+    "    vec2 d2 = dir * 3.23076923;\n"
+    "    vec3 sum = texture(source, uv).rgb * 0.22702703\n"
+    "             + (texture(source, uv + d1).rgb + texture(source, uv - d1).rgb) * 0.31621622\n"
+    "             + (texture(source, uv + d2).rgb + texture(source, uv - d2).rgb) * 0.07027027;\n"
+    "    color = vec4(sum, 1.0);\n"
+    "}\n";
+
+/* Full-res bloom composite used when bloom is active without FXAA. */
+static const char bloom_composite_fragment[] =
+    "#version 310 es\n"
+    "precision mediump float;\n"
+    "uniform mediump sampler2D source;\n"
+    "uniform mediump sampler2D bloom_tex;\n"
+    "uniform vec2 texel;\n"
+    "uniform float bloom_strength;\n"
+    "out vec4 color;\n"
+    "void main() {\n"
+    "    vec2 uv = gl_FragCoord.xy * texel;\n"
+    "    vec4 base = texture(source, uv);\n"
+    "    vec3 glow = texture(bloom_tex, uv).rgb;\n"
+    "    color = vec4(clamp(base.rgb + glow * bloom_strength, 0.0, 1.0), base.a);\n"
+    "}\n";
+
+static h75_status post_open(h75_media *m, bool fxaa, float bloom, float bloom_threshold,
+                            h75_error *e) {
+    const bool has_bloom = bloom > 0.f;
+    GLuint vs = compile(post_vertex, GL_VERTEX_SHADER, e);
+    if (!vs)
         return e ? e->code : H75_INVALID;
 
-    /* Reserve a unit beyond iChannel0..3 so neither pass rebinds textures
-     * per frame. Only the FXAA program samples the scene attachment. */
+    /* Reserve units beyond iChannel0..3 so passes never rebind textures per
+     * frame: unit 4 = scene, unit 5 = bloom A (thresh/final), unit 6 = bloom B. */
     glActiveTexture(GL_TEXTURE4);
     glBindTexture(GL_TEXTURE_2D, m->texture);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glUseProgram(m->fxaa_program);
-    glUniform1i(glGetUniformLocation(m->fxaa_program, "source"), 4);
-    glUniform2f(glGetUniformLocation(m->fxaa_program, "texel"),
-                1.f / (float)m->width, 1.f / (float)m->height);
 
-    /* The result is only read back, never sampled; no second texture needed. */
-    glGenRenderbuffers(1, &m->fxaa_color);
-    glBindRenderbuffer(GL_RENDERBUFFER, m->fxaa_color);
+    if (has_bloom) {
+        m->bloom_w = m->width > 1u ? m->width / 2u : 1u;
+        m->bloom_h = m->height > 1u ? m->height / 2u : 1u;
+
+        GLuint tfs = compile(bloom_thresh_fragment, GL_FRAGMENT_SHADER, e);
+        if (tfs)
+            m->bloom_thresh_program = link_program(vs, tfs, e);
+        glDeleteShader(tfs);
+        if (!m->bloom_thresh_program) {
+            glDeleteShader(vs);
+            return e ? e->code : H75_INVALID;
+        }
+        glUseProgram(m->bloom_thresh_program);
+        glUniform1i(glGetUniformLocation(m->bloom_thresh_program, "source"), 4);
+        glUniform2f(glGetUniformLocation(m->bloom_thresh_program, "half_texel"),
+                    1.f / (float)m->bloom_w, 1.f / (float)m->bloom_h);
+        glUniform2f(glGetUniformLocation(m->bloom_thresh_program, "texel"),
+                    1.f / (float)m->width, 1.f / (float)m->height);
+        glUniform1f(glGetUniformLocation(m->bloom_thresh_program, "threshold"), bloom_threshold);
+
+        GLuint bfs = compile(bloom_blur_fragment, GL_FRAGMENT_SHADER, e);
+        if (bfs)
+            m->bloom_blur_program = link_program(vs, bfs, e);
+        glDeleteShader(bfs);
+        if (!m->bloom_blur_program) {
+            glDeleteShader(vs);
+            return e ? e->code : H75_INVALID;
+        }
+        glUseProgram(m->bloom_blur_program);
+        glUniform2f(glGetUniformLocation(m->bloom_blur_program, "half_texel"),
+                    1.f / (float)m->bloom_w, 1.f / (float)m->bloom_h);
+        m->bloom_blur_src_loc = glGetUniformLocation(m->bloom_blur_program, "source");
+        m->bloom_blur_dir_loc = glGetUniformLocation(m->bloom_blur_program, "dir");
+
+        glGenTextures(2, m->bloom_tex);
+        glGenFramebuffers(2, m->bloom_fbo);
+        for (unsigned i = 0; i < 2; i++) {
+            glActiveTexture(GL_TEXTURE5 + i);
+            glBindTexture(GL_TEXTURE_2D, m->bloom_tex[i]);
+            if (m->rgb10a2) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB10_A2, (GLsizei)m->bloom_w,
+                             (GLsizei)m->bloom_h, 0, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, NULL);
+            } else {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)m->bloom_w, (GLsizei)m->bloom_h,
+                             0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            }
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glBindFramebuffer(GL_FRAMEBUFFER, m->bloom_fbo[i]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                                   m->bloom_tex[i], 0);
+            GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            GLenum error = glGetError();
+            if (status != GL_FRAMEBUFFER_COMPLETE || error != GL_NO_ERROR) {
+                glDeleteShader(vs);
+                return h75_fail(e, H75_IO,
+                                "bloom framebuffer setup failed (status 0x%x, GL error 0x%x)",
+                                status, error);
+            }
+        }
+    }
+
+    GLuint fs = 0;
+    if (fxaa) {
+        const char *srcs[2] = {has_bloom ? "#version 310 es\n#define WITH_BLOOM 1\n"
+                                         : "#version 310 es\n",
+                               fxaa_body};
+        fs = compile_parts(srcs, 2, GL_FRAGMENT_SHADER, e);
+    } else {
+        fs = compile(bloom_composite_fragment, GL_FRAGMENT_SHADER, e);
+    }
+    if (fs)
+        m->post_program = link_program(vs, fs, e);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    if (!m->post_program)
+        return e ? e->code : H75_INVALID;
+
+    glUseProgram(m->post_program);
+    glUniform1i(glGetUniformLocation(m->post_program, "source"), 4);
+    glUniform2f(glGetUniformLocation(m->post_program, "texel"),
+                1.f / (float)m->width, 1.f / (float)m->height);
+    if (has_bloom) {
+        glUniform1i(glGetUniformLocation(m->post_program, "bloom_tex"), 5);
+        glUniform1f(glGetUniformLocation(m->post_program, "bloom_strength"), bloom);
+    }
+
+    /* The final post result is only read back, never sampled; a renderbuffer suffices. */
+    glGenRenderbuffers(1, &m->post_color);
+    glBindRenderbuffer(GL_RENDERBUFFER, m->post_color);
     glRenderbufferStorage(GL_RENDERBUFFER, m->rgb10a2 ? GL_RGB10_A2 : GL_RGBA8,
                           (GLsizei)m->width, (GLsizei)m->height);
-    glGenFramebuffers(1, &m->fxaa_fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, m->fxaa_fbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, m->fxaa_color);
+    glGenFramebuffers(1, &m->post_fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, m->post_fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, m->post_color);
     GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
     GLenum error = glGetError();
     if (status != GL_FRAMEBUFFER_COMPLETE || error != GL_NO_ERROR)
-        return h75_fail(e, H75_IO, "FXAA framebuffer setup failed (status 0x%x, GL error 0x%x)",
+        return h75_fail(e, H75_IO, "post-process framebuffer setup failed (status 0x%x, GL error 0x%x)",
                         status, error);
+    glViewport(0, 0, (GLsizei)m->width, (GLsizei)m->height);
     return H75_OK;
 }
 
-static h75_status shader_open(h75_media *m, const char *path, bool fxaa, h75_error *e) {
+static h75_status shader_open(h75_media *m, const char *path, bool fxaa, float bloom,
+                              float bloom_threshold, h75_error *e) {
     bool expected = false;
     if (!atomic_compare_exchange_strong(&shader_active, &expected, true))
         return h75_fail(e, H75_BUSY, "one active EGL shader session is supported per process");
@@ -396,7 +560,7 @@ static h75_status shader_open(h75_media *m, const char *path, bool fxaa, h75_err
     m->pixels = malloc((size_t)m->width * m->height * 4);
     if (!m->pixels)
         return h75_fail(e, H75_MEMORY, "shader readback storage");
-    return fxaa ? fxaa_open(m, e) : H75_OK;
+    return (fxaa || bloom > 0.f) ? post_open(m, fxaa, bloom, bloom_threshold, e) : H75_OK;
 }
 static h75_status video_open(h75_media *m, const char *path, h75_error *e) {
     struct stat st;
@@ -462,8 +626,9 @@ static void video_close(h75_media *m) {
     m->eof_pts = 0.f;
 }
 h75_status h75_media_open(h75_media **out, const char *path, const char *shader_path, bool video,
-                          uint32_t w, uint32_t h, bool preserve_aspect, bool fxaa, bool rgb10a2,
-                          const atomic_bool *stop, h75_error *e) {
+                          uint32_t w, uint32_t h, bool preserve_aspect, bool fxaa, float bloom,
+                          float bloom_threshold, bool rgb10a2, const atomic_bool *stop,
+                          h75_error *e) {
     *out = NULL;
     h75_media *m = calloc(1, sizeof(*m));
     if (!m)
@@ -478,6 +643,8 @@ h75_status h75_media_open(h75_media **out, const char *path, const char *shader_
     m->fd = -1;
     m->stream = -1;
     m->channel_time0_loc = -1;
+    m->bloom_blur_src_loc = -1;
+    m->bloom_blur_dir_loc = -1;
     h75_status s = H75_OK;
     if (video) {
         m->video_path = strdup(path);
@@ -487,7 +654,7 @@ h75_status h75_media_open(h75_media **out, const char *path, const char *shader_
             s = video_open(m, path, e);
     }
     if (!s && m->has_shader)
-        s = shader_open(m, video ? shader_path : path, fxaa, e);
+        s = shader_open(m, video ? shader_path : path, fxaa, bloom, bloom_threshold, e);
     if (s) {
         h75_media_close(m);
         return s;
@@ -512,9 +679,25 @@ static int render_shader_frame(h75_media *m, uint8_t *rgba, float time, float dt
     glUniform1f(m->delta_loc, dt);
     glUniform1i(m->frame_loc, (GLint)m->frame_index++);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    if (m->fxaa_program) {
-        glBindFramebuffer(GL_FRAMEBUFFER, m->fxaa_fbo);
-        glUseProgram(m->fxaa_program);
+    if (m->bloom_thresh_program) {
+        glViewport(0, 0, (GLsizei)m->bloom_w, (GLsizei)m->bloom_h);
+        glBindFramebuffer(GL_FRAMEBUFFER, m->bloom_fbo[0]);
+        glUseProgram(m->bloom_thresh_program);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindFramebuffer(GL_FRAMEBUFFER, m->bloom_fbo[1]);
+        glUseProgram(m->bloom_blur_program);
+        glUniform1i(m->bloom_blur_src_loc, 5);
+        glUniform2f(m->bloom_blur_dir_loc, 1.f / (float)m->bloom_w, 0.f);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindFramebuffer(GL_FRAMEBUFFER, m->bloom_fbo[0]);
+        glUniform1i(m->bloom_blur_src_loc, 6);
+        glUniform2f(m->bloom_blur_dir_loc, 0.f, 1.f / (float)m->bloom_h);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glViewport(0, 0, (GLsizei)m->width, (GLsizei)m->height);
+    }
+    if (m->post_program) {
+        glBindFramebuffer(GL_FRAMEBUFFER, m->post_fbo);
+        glUseProgram(m->post_program);
         glDrawArrays(GL_TRIANGLES, 0, 3);
     }
     glReadPixels(0, 0, (GLsizei)m->width, (GLsizei)m->height, GL_RGBA,
@@ -704,12 +887,20 @@ void h75_media_close(h75_media *m) {
             if (m->texture)
                 glDeleteTextures(1, &m->texture);
             glDeleteTextures(4, m->channels);
-            if (m->fxaa_program)
-                glDeleteProgram(m->fxaa_program);
-            if (m->fxaa_fbo)
-                glDeleteFramebuffers(1, &m->fxaa_fbo);
-            if (m->fxaa_color)
-                glDeleteRenderbuffers(1, &m->fxaa_color);
+            if (m->post_program)
+                glDeleteProgram(m->post_program);
+            if (m->post_fbo)
+                glDeleteFramebuffers(1, &m->post_fbo);
+            if (m->post_color)
+                glDeleteRenderbuffers(1, &m->post_color);
+            if (m->bloom_thresh_program)
+                glDeleteProgram(m->bloom_thresh_program);
+            if (m->bloom_blur_program)
+                glDeleteProgram(m->bloom_blur_program);
+            if (m->bloom_fbo[0] || m->bloom_fbo[1])
+                glDeleteFramebuffers(2, m->bloom_fbo);
+            if (m->bloom_tex[0] || m->bloom_tex[1])
+                glDeleteTextures(2, m->bloom_tex);
             eglMakeCurrent(m->display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         }
         if (m->surface != EGL_NO_SURFACE)

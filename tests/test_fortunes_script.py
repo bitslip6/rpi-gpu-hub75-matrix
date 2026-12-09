@@ -42,7 +42,7 @@ class FortunesScriptTests(unittest.TestCase):
         result = self.run_script("--once")
         self.assertEqual(result.returncode, 0, result.stderr)
         args = json.loads(self.log.read_text())
-        self.assertEqual(args[args.index("-e") + 1], "Hello world!")
+        self.assertEqual(args[args.index("--text") + 1], "Hello world!")
         expected = (220 + len("Hello world!") * 64 + 69) // 70 + 2
         self.assertEqual(args[-2:], ["--seconds", str(expected)])
         self.assertIn("--text-no-wrap", args)
@@ -76,7 +76,8 @@ class FortunesScriptTests(unittest.TestCase):
     def test_invalid_inputs(self):
         for args in [("--duration", "0"), ("--duration",),
                      ("--file", "missing.glsl"),
-                     ("--frames", "10"), ("--", "--frames", "10")]:
+                     ("--frames", "10"), ("--", "--frames", "10"),
+                     ("-n", "10"), ("--", "-n", "10")]:
             with self.subTest(args=args):
                 result = self.run_script(*args)
                 self.assertNotEqual(result.returncode, 0)
@@ -106,7 +107,7 @@ class FortunesScriptTests(unittest.TestCase):
         result = self.run_script("--duration", "1", "--brightness", "100")
         self.assertEqual(result.returncode, 7, result.stderr)
         runs = json.loads(self.log.read_text())
-        self.assertEqual([args[args.index('-e') + 1] for args in runs],
+        self.assertEqual([args[args.index('--text') + 1] for args in runs],
                          ['Fortune number 1', 'Fortune number 2', 'Fortune number 3'])
         self.assertEqual(result.stderr.count('loading the next fortune'), 2)
         self.assertIn('runtime exited with status 7', result.stderr)

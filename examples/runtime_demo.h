@@ -7,9 +7,13 @@
 #include "runtime_text.h"
 #include <errno.h>
 #include <inttypes.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -233,7 +237,7 @@ static void runtime_demo_dashboard_update(runtime_demo_dashboard *d, h75_runtime
         runtime_demo_fixed("%u", c->chains), runtime_demo_fixed("%u", c->ports));
     const bool weighted = h75_output_is_weighted(c->output_mode);
     const char *mode = c->output_mode == H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR ? "weighted-bcm (plane-major)" :
-                       weighted ? "weighted-bcm" : "equal-slot";
+                       weighted ? "weighted-bcm (row-major)" : "equal-slot";
     if (weighted) {
         const uint32_t active_bits = stats.active_pwm_bits ? stats.active_pwm_bits : c->pwm_bits;
         RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED,
@@ -273,7 +277,7 @@ static void runtime_demo_dashboard_update(runtime_demo_dashboard *d, h75_runtime
             runtime_demo_fixed("%.3f", (double)cycle),
             runtime_demo_fixed("%.1f", (double)((float)mapped * hz)));
         RUNTIME_FIELDS(d, stats.rt_active ? RUNTIME_STYLE_GOOD : RUNTIME_STYLE_MUTED,
-            "Scanner RT {}  |  mlock {}  |  OE {}  |  video-rec {}  |  trim {}  |  blank pause {} us",
+            "Scanner RT {}  |  mlock {}  |  OE {}  |  camera {}  |  trim {}  |  blank pause {} us",
             runtime_demo_fixed("%s", stats.rt_active ? "FIFO" : "default"),
             runtime_demo_fixed("%s", stats.mem_locked ? "locked" : "unlocked"),
             stats.pio_oe_active && stats.pio_dma_underruns
@@ -342,6 +346,381 @@ static bool runtime_demo_has_shader_ext(const char *path) {
     return false;
 }
 
+static void runtime_demo_print_help(void) {
+    puts("HUB75 Runtime Demo - drive LED matrix panels with shaders, video, text, or CPU graphics.\n"
+         "\n"
+         "Usage:\n"
+         "  taskset -c 0-2 example_runtime [OPTIONS]      (Pi 5 GPIO output, default)\n"
+         "  example_runtime --offscreen [OPTIONS]         (render offscreen, no GPIO)\n"
+         "\n"
+         "Display & Topology:\n"
+         "      --gpio                  Physical Pi 5 GPIO output (default; requires CPU3 scanner)\n"
+         "      --offscreen             Disable GPIO output (safe for testing on any host)\n"
+         "  -W, --width N               Total canvas width in pixels (default: 64)\n"
+         "  -H, --height N              Total canvas height in pixels (default: 64)\n"
+         "      --panel-width N         Single panel width in pixels (default: 64)\n"
+         "      --panel-height N        Single panel height in pixels (default: 64)\n"
+         "  -p, --ports N               Parallel HUB75 ports, 1..3 (default: height / panel-height)\n"
+         "  -c, --chains N              Chained panels per port, 1..16 (default: width / panel-width)\n"
+         "  -f, --fps N                 Target content frame rate (default: 60)\n"
+         "  -b, --brightness N          LED brightness, 0..254; 0=off, 254=max (default: 200)\n"
+         "\n"
+         "Media (Shader / Video - requires GPU build):\n"
+         "  -i, --file PATH             Play a GLSL shader (.glsl/.frag/.fs) or video (.mp4/.mkv/...)\n"
+         "  -l, --loop                  Loop video playback continuously\n"
+         "  -s, --speed N               Playback speed multiplier, 0.001..100 (default: 1.0)\n"
+         "      --fxaa                  Enable native-resolution FXAA anti-aliasing on shaders\n"
+         "      --bloom N               GPU bloom glow strength on shaders, 0..4 (default: 0/off)\n"
+         "      --bloom-threshold N     Bloom bright-pass threshold, 0..1 (default: 0.65)\n"
+         "\n"
+         "Text Overlay (composited on top of background, or black if standalone):\n"
+         "  -t, --text TEXT             Message to display; use '-' to read messages from stdin\n"
+         "      --font DIR              SDF font directory (default: assets/roboto)\n"
+         "      --text-size N           Font height in pixels, 0<N<=256 (default: 16)\n"
+         "      --text-color HEX        Fill color as RRGGBB[AA] (default: FFFFFFFF)\n"
+         "      --text-position X:Y     Starting X:Y position in pixels (default: 2:2)\n"
+         "      --text-speed N          Scroll speed in pixels/sec; 0=static (default: 20)\n"
+         "\n"
+         "Run Control & Help:\n"
+         "      --seconds N|forever     Stop after N seconds, or 'forever' (default: forever)\n"
+         "  -v, --verbose               Show live runtime stats dashboard on stderr (500 ms)\n"
+         "      --doctor                Run read-only environment & Pi 5 readiness check\n"
+         "  -h, --help                  Show this quick reference\n"
+         "      --help-all              Show all options (BCM tuning, hardware, full text, benchmarks)\n"
+         "\n"
+         "Examples:\n"
+         "  # Play a shader on a 3x3 64px matrix (192x192) with live stats:\n"
+         "  taskset -c 0-2 example_runtime -W 192 -H 192 -b 120 -i shaders/cartoon.glsl -v\n"
+         "\n"
+         "  # Loop a video with scrolling green text overlay:\n"
+         "  taskset -c 0-2 example_runtime -W 192 -H 192 -i clip.mp4 -l -t \"Hello HUB75!\" --text-color 00FF80\n"
+         "\n"
+         "  # Test offscreen without hardware for 5 seconds:\n"
+         "  example_runtime --offscreen -W 128 -H 64 -t \"Test\" --seconds 5 -v");
+}
+
+static void runtime_demo_print_help_all(void) {
+    fputs("HUB75 Runtime Demo - Full Option Reference\n"
+          "\n"
+          "Usage:\n"
+          "  taskset -c 0-2 example_runtime [OPTIONS]      (Pi 5 GPIO output, default)\n"
+          "  example_runtime --offscreen [OPTIONS]         (render offscreen, no GPIO)\n"
+          "\n"
+          "================================================================================\n"
+          "DISPLAY & PANEL TOPOLOGY\n"
+          "================================================================================\n"
+          "      --gpio                  Physical Pi 5 GPIO output (default). The scanner thread\n"
+          "                              pins itself to isolated CPU3; launch the process with\n"
+          "                              'taskset -c 0-2' so render/mapper threads stay off CPU3.\n"
+          "      --offscreen             Render RGBA frames without opening GPIO or scanning.\n"
+          "                              Works on any host; BCM/dither/hardware flags are accepted\n"
+          "                              and validated but not scanned to pins.\n"
+          "  -W, --width N               Total display width in pixels, 1..4096 (default: 64).\n"
+          "  -H, --height N              Total display height in pixels, 1..4096 (default: 64).\n"
+          "      --panel-width N         Single physical panel width in pixels (default: 64).\n"
+          "      --panel-height N        Single physical panel height in pixels (default: 64).\n"
+          "  -p, --ports N               Parallel HUB75 output ports, 1..3. When omitted, inferred\n"
+          "                              as height / panel-height (height must be divisible).\n"
+          "  -c, --chains N              Daisy-chained panels per port, 1..16. When omitted, inferred\n"
+          "                              as width / panel-width (width must be divisible).\n"
+          "  -f, --fps N                 Target content frame rate in frames/sec (default: 60).\n"
+          "                              Independent of physical panel refresh rate (Hz).\n"
+          "\n", stdout);
+    fputs("================================================================================\n"
+          "MEDIA PLAYBACK (GPU BUILD ONLY)\n"
+          "================================================================================\n"
+          "  -i, --file PATH             Play a shader or local video; type is selected by file\n"
+          "                              extension (case-insensitive):\n"
+          "                                Shaders: .glsl .frag .fs\n"
+          "                                Videos:  .mp4 .m4v .mkv .webm .mov .avi .mpg .mpeg .ts .y4m\n"
+          "  -l, --loop                  Repeat video playback at EOF (also resets overlay clock).\n"
+          "  -s, --speed N               Time scale for shader/video playback, 0.001..100\n"
+          "                              (default: 1.0). Requires --file. Scales text overlay\n"
+          "                              animation speed proportionally; independent of --fps.\n"
+          "      --preserve-aspect       Fit video with centered black bars instead of stretching\n"
+          "                              to fill the display (default: stretch).\n"
+          "      --video-shader PATH     Apply a Shadertoy-compatible GLSL post-process shader\n"
+          "                              (.glsl/.frag/.fs) to decoded video frames on iChannel0.\n"
+          "                              Requires --file with a video. Compatible with --fxaa\n"
+          "                              and --bloom.\n"
+          "      --fxaa                  Enable native-resolution GPU FXAA anti-aliasing on\n"
+          "                              shader output (works with shader --file or --video-shader).\n"
+          "      --bloom N               Enable half-resolution GPU bloom glow post-pass on\n"
+          "                              shader output with strength N in 0..4 (default: 0/off).\n"
+          "                              Compatible with --fxaa and --video-shader.\n"
+          "      --bloom-threshold N     Bright-pass extraction threshold for --bloom in 0..1\n"
+          "                              (default: 0.65). Lower values bloom more midtones.\n"
+          "\n"
+          "================================================================================\n"
+          "COLOR, BRIGHTNESS & DITHERING\n"
+          "================================================================================\n"
+          "  -b, --brightness N          Overall LED drive level, 0..254 (default: 200).\n"
+          "                              0 = black/off, 254 = maximum drive.\n"
+          "  -d, --dither N              Fixed spatial dithering strength, integer 0..10\n"
+          "                              (default: 0/off). Perturbs dark tones before LUT lookup\n"
+          "                              to smooth low-brightness banding. Works in all output\n"
+          "                              modes; GPIO output only.\n"
+          "      --color-curve CURVE     Perceptual transfer curve (default: cie):\n"
+          "                                cie    Inverse CIE L* perceptual lightness curve\n"
+          "                                gamma  Power-law curve using --gamma exponent\n"
+          "      --gamma N               Gamma exponent when --color-curve gamma (default: 1.0).\n"
+          "      --temporal-dither       Enable temporal quantization dithering across refresh\n"
+          "                              cycles (default: off). [equal-slot mode only; GPIO only]\n"
+          "\n", stdout);
+    fputs("================================================================================\n"
+          "HARDWARE SCANNING & WEIGHTED BCM TUNING\n"
+          "================================================================================\n"
+          "      --output-mode MODE      Bit-modulation & scan order (default: plane-major):\n"
+          "                                plane-major  Weighted BCM; scans all row pairs per\n"
+          "                                             bitplane before advancing. Best visual\n"
+          "                                             uniformity and least banding (recommended).\n"
+          "                                row-major    Weighted BCM; scans all bitplanes for a\n"
+          "                                             row pair before advancing.\n"
+          "                                equal-slot   Legacy fixed-slot BCM using --bit-depth.\n"
+          "                              Weighted modes require Pi 5 RIO for physical GPIO output.\n"
+          "      --pwm-bits N            PWM color bit depth for weighted BCM, 1..11 (default: 11).\n"
+          "                              Lower values raise refresh rate with fewer dark steps.\n"
+          "      --pwm-lsb-ns N          Base LSB pulse duration in nanoseconds for weighted BCM\n"
+          "                              (default: 130). Higher values brighten/slow scans.\n"
+          "      --bit-depth N           Slot count for legacy equal-slot mode, 32..64\n"
+          "                              (default: 64). [equal-slot mode only]\n"
+          "      --camera-mode           Split and interleave long MSB bitplanes into evenly-\n"
+          "                              weighted sub-frames to eliminate rolling-shutter flicker\n"
+          "                              and banding when filming panels with a camera\n"
+          "                              (default: off). [weighted modes only]\n"
+          "      --auto-trim-dark        At low brightness, automatically omit guaranteed-zero\n"
+          "                              upper bitplanes and compensate duty cycle to raise panel\n"
+          "                              refresh rate while preserving visual brightness\n"
+          "                              (default: off). [weighted modes only]\n"
+          "      --pio-oe                Use Pi 5 RP1 PIO DMA hardware-timed PIN_OE pulses instead\n"
+          "                              of software RIO delays (default: off). Reduces pulse\n"
+          "                              jitter; requires /dev/pio0 access (typically 'gpio' group).\n"
+          "                              [weighted modes only]\n"
+          "      --frame-pause-us N      Optional blanked (OE-high) pause after each complete\n"
+          "                              weighted scan cycle, 0..50000 us (default: 0).\n"
+          "                              [weighted modes only]\n"
+          "      --no-rt                 Disable best-effort SCHED_FIFO real-time priority and\n"
+          "                              mlockall() on the weighted GPIO scanner thread.\n"
+          "                              Normally runs non-root when CAP_SYS_NICE/CAP_IPC_LOCK\n"
+          "                              (or rtprio/memlock ulimits) are granted; otherwise prints\n"
+          "                              a notice at startup and continues normally.\n"
+          "      --queue-depth N         SPSC frame ring buffer depth (default: 4). Physical\n"
+          "                              weighted GPIO requires a power-of-two depth >= 2.\n"
+          "\n", stdout);
+    fputs("================================================================================\n"
+          "TEXT OVERLAY\n"
+          "================================================================================\n"
+          "Any text option enables the text overlay. Text is composited AFTER the background\n"
+          "(shader, video, 3D scene, upload, or CPU lines). With no background selected, the\n"
+          "background is solid black (add --lines N to draw CPU lines behind standalone text).\n"
+          "\n"
+          "  -t, --text TEXT             Message to display (default: \"NATIVE HUB75\" when enabled).\n"
+          "                              Pass '-' to stream messages from stdin: blank lines\n"
+          "                              delimit records, embedded newlines become spaces, EOF\n"
+          "                              commits the last record (max 65535 bytes; non-blocking;\n"
+          "                              each new record replaces the active message).\n"
+          "      --font DIR              SDF font directory containing metrics.csv + glyph PNGs\n"
+          "                              (default: assets/roboto).\n"
+          "      --text-size N           Line height in pixels, 0 < N <= 256 (default: 16).\n"
+          "      --text-position X:Y     Initial top-left position in pixels (default: 2:2).\n"
+          "      --text-y N              Override only the vertical Y position in pixels.\n"
+          "      --text-direction X:Y    Scroll direction vector, components -1..1 (default: -1:0,\n"
+          "                              scrolling left).\n"
+          "      --text-speed N          Scroll speed in pixels/sec (default: 20; 0 = static).\n"
+          "      --text-color HEX        Fill color as RRGGBB or RRGGBBAA, optional '#' prefix\n"
+          "                              (default: FFFFFFFF).\n"
+          "      --text-weight N         SDF stroke weight, 0 < N <= 4 (default: 1.0).\n"
+          "      --text-tracking N       Extra spacing between glyphs, -256..256 px (default: 0).\n"
+          "      --text-outline-color HEX\n"
+          "                              Outline color as RRGGBB[AA] (default: 000000FF).\n"
+          "      --text-outline-width N  Normalized outline width, 0..1; 0 disables outline\n"
+          "                              (default: 0.1).\n"
+          "      --text-style SPEC       Compact style tuple 'font:weight:color:outline:width'.\n"
+          "                              Empty fields keep current/default values. A bare font\n"
+          "                              name (no '/') resolves under assets/.\n"
+          "      --text-sine F:A:S       Vertical sine-wave deformation 'freq:amplitude:speed'\n"
+          "                              (default: off).\n"
+          "      --text-no-wrap          Disable horizontal scroll wraparound (default: wrap on).\n"
+          "\n", stdout);
+    puts("================================================================================\n"
+         "BUILT-IN DEMOS, RUN CONTROL & DIAGNOSTICS\n"
+         "================================================================================\n"
+         "      --demo MODE             Built-in background when --file is not set (default: lines):\n"
+         "                                lines   Animated CPU line stress test (--lines N)\n"
+         "                                scene   Rotating 3D cube CPU renderer (--shadows)\n"
+         "                                upload  Raw CPU RGBA frame upload benchmark\n"
+         "      --lines N               Number of CPU lines in 'lines' demo (default: 512).\n"
+         "                              Also adds lines behind standalone text when specified.\n"
+         "      --shadows               Enable shadow mapping for '--demo scene'.\n"
+         "      --retained              Run CPU/scene/text drawlists on the runtime's internal\n"
+         "                              retained playback thread (h75_runtime_play) instead of\n"
+         "                              the CLI's manual acquire/draw/submit loop.\n"
+         "      --seconds N|forever     Wall-clock run limit in seconds, or 'forever' / '-1'\n"
+         "                              (default: forever; stop with Ctrl+C / SIGTERM).\n"
+         "  -n, --frames N              Stop after N measured frames (after --warmup).\n"
+         "      --warmup N              Warmup frames excluded from JSON benchmark summary\n"
+         "                              printed to stdout on exit (default: 50).\n"
+         "  -o, --dump-rgba PATH        Write final framebuffer as raw RGBA8 bytes (WxHx4) on exit.\n"
+         "  -v, --verbose               Live runtime dashboard on stderr (500 ms refresh; honors\n"
+         "                              NO_COLOR; uses alternate screen on interactive TTYs).\n"
+         "      --doctor                Run a read-only preflight check of build capabilities,\n"
+         "                              CPU3 isolation, taskset affinity, /dev/gpiomem0, /dev/pio0,\n"
+         "                              and RT/mlock limits, then exit without opening GPIO.\n"
+         "  -h, --help                  Show basic help (most common options and examples).\n"
+         "      --help-all              Show this full option reference.");
+}
+
+static bool runtime_demo_read_text(const char *path, char *buf, size_t size) {
+    if (!size) return false;
+    buf[0] = '\0';
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    size_t n = fread(buf, 1, size - 1, f);
+    fclose(f);
+    for (size_t i = 0; i < n; ++i)
+        if (buf[i] == '\0') buf[i] = ' ';
+    buf[n] = '\0';
+    while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' '))
+        buf[--n] = '\0';
+    return true;
+}
+
+static bool runtime_demo_cpulist_has(const char *list, unsigned target) {
+    const char *p = list;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+        if (!*p) break;
+        char *end = NULL;
+        unsigned long a = strtoul(p, &end, 10);
+        if (end == p) return false;
+        unsigned long b = a;
+        if (*end == '-') {
+            p = end + 1;
+            b = strtoul(p, &end, 10);
+            if (end == p) return false;
+        }
+        if (target >= a && target <= b) return true;
+        p = end;
+        if (*p && *p != ',' && *p != ' ' && *p != '\t') return false;
+    }
+    return false;
+}
+
+static uint64_t runtime_demo_cap_eff(void) {
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return 0;
+    char line[256];
+    uint64_t caps = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "CapEff:", 7)) {
+            caps = strtoull(line + 7, NULL, 16);
+            break;
+        }
+    }
+    fclose(f);
+    return caps;
+}
+
+static int runtime_demo_doctor(void) {
+    uint32_t caps = hub75_runtime_capabilities();
+    const char *build = hub75_runtime_build();
+    puts("HUB75 Runtime Doctor (read-only preflight check)\n");
+    printf("[OK]   Runtime: ABI %u, build '%s'\n", hub75_runtime_abi(), build ? build : "unknown");
+    printf("       Capabilities: cpu=%s shader=%s video=%s png=%s jpeg=%s gpio=%s neon=%s\n",
+           (caps & HUB75_CAP_CPU) ? "yes" : "no",
+           (caps & HUB75_CAP_SHADER) ? "yes" : "no",
+           (caps & HUB75_CAP_VIDEO) ? "yes" : "no",
+           (caps & HUB75_CAP_PNG) ? "yes" : "no",
+           (caps & HUB75_CAP_JPEG) ? "yes" : "no",
+           (caps & HUB75_CAP_GPIO) ? "yes" : "no",
+           (caps & HUB75_CAP_NEON) ? "yes" : "no");
+
+    char model[256] = {0};
+    struct utsname uts = {0};
+    uname(&uts);
+    bool have_model = runtime_demo_read_text("/proc/device-tree/model", model, sizeof(model));
+    bool is_pi5 = have_model && strstr(model, "Raspberry Pi 5") != NULL;
+    if (have_model)
+        printf("%s Platform: %s (%s)\n", is_pi5 ? "[OK]  " : "[INFO]", model, uts.machine);
+    else
+        printf("[INFO] Platform: %s %s (not a Raspberry Pi 5; use --offscreen)\n",
+               uts.sysname, uts.machine);
+
+    char isolated[128] = {0};
+    bool cpu3_isolated = runtime_demo_read_text("/sys/devices/system/cpu/isolated",
+                                                isolated, sizeof(isolated)) &&
+                         runtime_demo_cpulist_has(isolated, 3);
+    if (cpu3_isolated)
+        printf("[OK]   CPU3 isolation: isolated CPUs = '%s'\n", isolated);
+    else if (is_pi5)
+        printf("[WARN] CPU3 isolation: CPU 3 is not isolated (isolated='%s').\n"
+               "       Fix: sudo python3 configure-system.py --dry-run  (then without --dry-run & reboot)\n",
+               isolated[0] ? isolated : "none");
+    else
+        printf("[INFO] CPU3 isolation: not active (isolated='%s'; only required for Pi 5 GPIO)\n",
+               isolated[0] ? isolated : "none");
+
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        long ncpus = sysconf(_SC_NPROCESSORS_CONF);
+        char cpulist[128] = {0};
+        size_t pos = 0;
+        for (size_t cpu = 0; cpu < (size_t)CPU_SETSIZE && cpu < 64; ++cpu) {
+            if (CPU_ISSET(cpu, &mask)) {
+                int w = snprintf(cpulist + pos, sizeof(cpulist) - pos, "%s%zu",
+                                 pos ? "," : "", cpu);
+                if (w > 0 && (size_t)w < sizeof(cpulist) - pos) pos += (size_t)w;
+            }
+        }
+        bool has_cpu3 = CPU_ISSET(3, &mask);
+        if (!has_cpu3 && ncpus >= 4)
+            printf("[OK]   Process affinity: CPUs {%s} (CPU 3 kept free for scanner)\n", cpulist);
+        else if (is_pi5 && has_cpu3)
+            printf("[WARN] Process affinity: CPUs {%s} includes CPU 3.\n"
+                   "       Fix: launch physical GPIO runs with 'taskset -c 0-2 ./build/release/example_runtime ...'\n",
+                   cpulist);
+        else
+            printf("[INFO] Process affinity: CPUs {%s} (for Pi 5 GPIO, launch with 'taskset -c 0-2')\n",
+                   cpulist);
+    }
+
+    const char *devs[] = {"/dev/gpiomem0", "/dev/pio0"};
+    const char *roles[] = {"Pi 5 RIO GPIO", "Pi 5 RP1 PIO (--pio-oe, optional)"};
+    for (size_t i = 0; i < 2; ++i) {
+        struct stat st;
+        if (stat(devs[i], &st) != 0) {
+            printf("[%s] Device %s (%s): not present\n",
+                   (i == 0 && is_pi5) ? "WARN" : "INFO", devs[i], roles[i]);
+        } else if (access(devs[i], R_OK | W_OK) == 0) {
+            printf("[OK]   Device %s (%s): readable & writable\n", devs[i], roles[i]);
+        } else {
+            printf("[WARN] Device %s (%s): permission denied.\n"
+                   "       Fix: sudo usermod -aG gpio $USER  (then log out and back in)\n",
+                   devs[i], roles[i]);
+        }
+    }
+
+    struct rlimit rt_lim = {0}, ml_lim = {0};
+    getrlimit(RLIMIT_RTPRIO, &rt_lim);
+    getrlimit(RLIMIT_MEMLOCK, &ml_lim);
+    uint64_t cap_eff = runtime_demo_cap_eff();
+    bool can_rt = (cap_eff & (UINT64_C(1) << 23)) != 0 || rt_lim.rlim_cur > 0;
+    bool can_mlock = (cap_eff & (UINT64_C(1) << 14)) != 0 ||
+                     ml_lim.rlim_cur == RLIM_INFINITY || ml_lim.rlim_cur >= 64u * 1024u * 1024u;
+    if (can_rt && can_mlock)
+        puts("[OK]   Real-time scanner: SCHED_FIFO and mlockall available non-root");
+    else
+        printf("[INFO] Real-time scanner: SCHED_FIFO=%s mlock=%s (best-effort; output still works).\n"
+               "       Optional: grant CAP_SYS_NICE/CAP_IPC_LOCK or raise rtprio/memlock ulimits.\n",
+               can_rt ? "yes" : "no", can_mlock ? "yes" : "no");
+
+    puts("\nNext steps:\n"
+         "  Offscreen test: ./build/release/example_runtime --offscreen -W 128 -H 64 -t \"Hello\" --seconds 3 -v\n"
+         "  Pi 5 GPIO run:  taskset -c 0-2 ./build/release/example_runtime -W 192 -H 192 -i shaders/cartoon.glsl -v");
+    return 0;
+}
+
 /* Inspect only the final path component, not dots in parent directories. */
 static int runtime_demo_file_type(const char *path, bool *video) {
     const char *name = strrchr(path, '/');
@@ -349,7 +728,7 @@ static int runtime_demo_file_type(const char *path, bool *video) {
     const char *extension = strrchr(name, '.');
     static const char *const shaders[] = {".glsl", ".frag", ".fs"};
     static const char *const videos[] = {
-        ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".mpg", ".mpeg", ".ts"
+        ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".mpg", ".mpeg", ".ts", ".y4m"
     };
     if (extension) {
         for (size_t i = 0; i < sizeof(shaders) / sizeof(shaders[0]); ++i)
@@ -365,7 +744,7 @@ static int runtime_demo_file_type(const char *path, bool *video) {
     }
     fprintf(stderr, "runtime: unsupported file type for --file '%s'; expected shader "
                     "(.glsl, .frag, .fs) or video "
-                    "(.mp4, .m4v, .mkv, .webm, .mov, .avi, .mpg, .mpeg, .ts)\n", path);
+                    "(.mp4, .m4v, .mkv, .webm, .mov, .avi, .mpg, .mpeg, .ts, .y4m)\n", path);
     return 2;
 }
 
@@ -377,287 +756,302 @@ static int hub75_runtime_demo(int argc, char **argv) {
     c.output_mode = H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
     unsigned frames = 0, lines = 512, warmup = 50;
     int64_t seconds = -1;
-    float speed = 1.f;
+    float speed = 1.f, shader_bloom = 0.f, bloom_threshold = 0.65f;
     bool ports_set = false, chains_set = false, verbose = false, speed_set = false,
-         lines_set = false;
+         lines_set = false, demo_set = false, bloom_set = false, bloom_threshold_set = false;
     const char *dump = NULL, *media = NULL, *video_shader = NULL;
     runtime_text_options text_options = runtime_text_defaults();
     bool video = false, loop = false, retained = false, upload = false, scene = false,
-         shadows = false, shader_fxaa = false, shader_aa_set = false;
+         shadows = false, shader_fxaa = false;
     for (int i = 1; i < argc; i++) {
         int text_arg = runtime_text_argument(&text_options, argc, argv, &i);
         if (text_arg < 0) return 2;
         if (text_arg) continue;
-        if (!strcmp(argv[i], "--verbose") || !strcmp(argv[i], "-v")) {
-            verbose = true;
+        const char *raw = argv[i];
+        char opt_buf[64];
+        const char *option = raw;
+        const char *inline_val = NULL;
+        if (!strncmp(raw, "--", 2)) {
+            const char *eq = strchr(raw, '=');
+            if (eq) {
+                size_t len = (size_t)(eq - raw);
+                if (len < sizeof(opt_buf)) {
+                    memcpy(opt_buf, raw, len);
+                    opt_buf[len] = '\0';
+                    option = opt_buf;
+                    inline_val = eq + 1;
+                }
+            }
+        }
+        bool is_bool = false;
+        if (!strcmp(option, "-h") || !strcmp(option, "--help")) {
+            if (inline_val) return runtime_demo_argument_error(option, inline_val);
+            runtime_demo_print_help();
+            return 0;
+        }
+        if (!strcmp(option, "--help-all")) {
+            if (inline_val) return runtime_demo_argument_error(option, inline_val);
+            runtime_demo_print_help_all();
+            return 0;
+        }
+        if (!strcmp(option, "--doctor")) {
+            if (inline_val) return runtime_demo_argument_error(option, inline_val);
+            return runtime_demo_doctor();
+        }
+        if (!strcmp(option, "--verbose") || !strcmp(option, "-v")) {
+            verbose = true; is_bool = true;
+        } else if (!strcmp(option, "--gpio")) {
+            c.offscreen = false; is_bool = true;
+        } else if (!strcmp(option, "--offscreen")) {
+            c.offscreen = true; is_bool = true;
+        } else if (!strcmp(option, "--no-rt")) {
+            c.rt_sched = false; is_bool = true;
+        } else if (!strcmp(option, "--pio-oe")) {
+            c.pio_oe = true; is_bool = true;
+        } else if (!strcmp(option, "--camera-mode")) {
+            c.video_record = true; is_bool = true;
+        } else if (!strcmp(option, "--auto-trim-dark")) {
+            c.auto_trim_dark = true; is_bool = true;
+        } else if (!strcmp(option, "--temporal-dither")) {
+            c.quant_dither = true; is_bool = true;
+        } else if (!strcmp(option, "--retained")) {
+            retained = true; is_bool = true;
+        } else if (!strcmp(option, "--loop") || !strcmp(option, "-l")) {
+            loop = true; is_bool = true;
+        } else if (!strcmp(option, "--fxaa")) {
+            shader_fxaa = true; is_bool = true;
+        } else if (!strcmp(option, "--preserve-aspect")) {
+            c.video_preserve_aspect = true; is_bool = true;
+        } else if (!strcmp(option, "--shadows")) {
+            shadows = true; is_bool = true;
+        }
+        if (is_bool) {
+            if (inline_val) {
+                fprintf(stderr, "runtime: %s does not take a value; use --help\n", option);
+                return 2;
+            }
             continue;
         }
-        if (!strcmp(argv[i], "--gpio")) {
-            c.offscreen = false;
-            continue;
+        enum {
+            OPT_NONE, OPT_FILE, OPT_VIDEO_SHADER, OPT_DUMP, OPT_DEMO, OPT_OUTPUT_MODE,
+            OPT_COLOR_CURVE, OPT_SPEED, OPT_BLOOM, OPT_BLOOM_THRESHOLD, OPT_GAMMA, OPT_SECONDS,
+            OPT_WIDTH, OPT_HEIGHT, OPT_PORTS, OPT_CHAINS, OPT_PANEL_WIDTH, OPT_PANEL_HEIGHT,
+            OPT_FPS, OPT_BRIGHTNESS, OPT_DITHER, OPT_BIT_DEPTH, OPT_PWM_BITS, OPT_PWM_LSB_NS,
+            OPT_FRAME_PAUSE_US, OPT_QUEUE_DEPTH, OPT_FRAMES, OPT_WARMUP, OPT_LINES
+        } kind = OPT_NONE;
+        if (!strcmp(option, "--file") || !strcmp(option, "-i")) kind = OPT_FILE;
+        else if (!strcmp(option, "--video-shader")) kind = OPT_VIDEO_SHADER;
+        else if (!strcmp(option, "--dump-rgba") || !strcmp(option, "-o")) kind = OPT_DUMP;
+        else if (!strcmp(option, "--demo")) kind = OPT_DEMO;
+        else if (!strcmp(option, "--output-mode")) kind = OPT_OUTPUT_MODE;
+        else if (!strcmp(option, "--color-curve")) kind = OPT_COLOR_CURVE;
+        else if (!strcmp(option, "--speed") || !strcmp(option, "-s")) kind = OPT_SPEED;
+        else if (!strcmp(option, "--bloom")) kind = OPT_BLOOM;
+        else if (!strcmp(option, "--bloom-threshold")) kind = OPT_BLOOM_THRESHOLD;
+        else if (!strcmp(option, "--gamma")) kind = OPT_GAMMA;
+        else if (!strcmp(option, "--seconds")) kind = OPT_SECONDS;
+        else if (!strcmp(option, "--width") || !strcmp(option, "-W")) kind = OPT_WIDTH;
+        else if (!strcmp(option, "--height") || !strcmp(option, "-H")) kind = OPT_HEIGHT;
+        else if (!strcmp(option, "--ports") || !strcmp(option, "-p")) kind = OPT_PORTS;
+        else if (!strcmp(option, "--chains") || !strcmp(option, "-c")) kind = OPT_CHAINS;
+        else if (!strcmp(option, "--panel-width")) kind = OPT_PANEL_WIDTH;
+        else if (!strcmp(option, "--panel-height")) kind = OPT_PANEL_HEIGHT;
+        else if (!strcmp(option, "--fps") || !strcmp(option, "-f")) kind = OPT_FPS;
+        else if (!strcmp(option, "--brightness") || !strcmp(option, "-b")) kind = OPT_BRIGHTNESS;
+        else if (!strcmp(option, "--dither") || !strcmp(option, "-d")) kind = OPT_DITHER;
+        else if (!strcmp(option, "--bit-depth")) kind = OPT_BIT_DEPTH;
+        else if (!strcmp(option, "--pwm-bits")) kind = OPT_PWM_BITS;
+        else if (!strcmp(option, "--pwm-lsb-ns")) kind = OPT_PWM_LSB_NS;
+        else if (!strcmp(option, "--frame-pause-us")) kind = OPT_FRAME_PAUSE_US;
+        else if (!strcmp(option, "--queue-depth")) kind = OPT_QUEUE_DEPTH;
+        else if (!strcmp(option, "--frames") || !strcmp(option, "-n")) kind = OPT_FRAMES;
+        else if (!strcmp(option, "--warmup")) kind = OPT_WARMUP;
+        else if (!strcmp(option, "--lines")) kind = OPT_LINES;
+        else {
+            fprintf(stderr, "runtime: unknown option '%s'; use --help\n", raw);
+            return 2;
         }
-        if (!strcmp(argv[i], "--offscreen")) {
-            c.offscreen = true;
-            continue;
+        const char *arg = inline_val;
+        if (!arg) {
+            if (++i >= argc)
+                return runtime_demo_argument_error(option, NULL);
+            arg = argv[i];
+            if ((kind == OPT_FILE || kind == OPT_VIDEO_SHADER) && !strncmp(arg, "--", 2))
+                return runtime_demo_argument_error(option, NULL);
         }
-        if (!strcmp(argv[i], "--no-rt")) {
-            c.rt_sched = false;
-            continue;
-        }
-        if (!strcmp(argv[i], "--pio-oe")) {
-            c.pio_oe = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--video-record")) {
-            c.video_record = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--auto-trim-dark")) {
-            c.auto_trim_dark = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--quant-dither") || !strcmp(argv[i], "-q")) {
-            c.quant_dither = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--retained")) {
-            retained = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--loop")) {
-            loop = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--upload")) {
-            upload = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--shadows")) {
-            shadows = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--scene")) {
-            scene = true;
-            continue;
-        }
-        if (!strcmp(argv[i], "--file")) {
-            if (++i >= argc || !strncmp(argv[i], "--", 2))
-                return runtime_demo_argument_error("--file", NULL);
-            media = argv[i];
+        if (kind == OPT_FILE) {
+            media = arg;
             if (runtime_demo_file_type(media, &video))
                 return 2;
             continue;
         }
-        if (!strcmp(argv[i], "--video-shader")) {
-            if (++i >= argc || !argv[i][0] || !strncmp(argv[i], "--", 2))
-                return runtime_demo_argument_error("--video-shader", NULL);
-            if (!runtime_demo_has_shader_ext(argv[i])) {
+        if (kind == OPT_VIDEO_SHADER) {
+            if (!arg[0])
+                return runtime_demo_argument_error(option, NULL);
+            if (!runtime_demo_has_shader_ext(arg)) {
                 fprintf(stderr, "runtime: --video-shader requires a GLSL shader "
-                                "(.glsl, .frag, .fs), got '%s'\n", argv[i]);
+                                "(.glsl, .frag, .fs), got '%s'\n", arg);
                 return 2;
             }
-            video_shader = argv[i];
+            video_shader = arg;
             continue;
         }
-        if (!strcmp(argv[i], "--dump")) {
-            if (++i >= argc)
-                return runtime_demo_argument_error("--dump", NULL);
-            dump = argv[i];
+        if (kind == OPT_DUMP) {
+            if (!arg[0])
+                return runtime_demo_argument_error(option, NULL);
+            dump = arg;
             continue;
         }
-        if (!strcmp(argv[i], "--help")) {
-            puts("--gpio (default; mandatory CPU3 scanner; launch taskset -c 0-2) | --offscreen (no GPIO)\n"
-                 "--width N --height N --ports N --chains N (omitted topology inferred from panel size)\n"
-                 "--panel-width N --panel-height N --fps N --bit-depth N --queue-depth N\n"
-                 "--brightness N (0..254; default 200; 0=off, 254=maximum)\n"
-                 "--quant-dither, -q (temporal quantization dithering; default off)\n"
-                 "--dither N, -l N (spatial dithering, integer 0..10; default 0/off)\n"
-                 "  Spatial: fixed pattern in both modes; temporal: equal-slot only. GPIO output only.\n"
-                 "--speed N (shader/video time scale 0.001..100; default 1; independent of FPS)\n"
-                 "--output-mode weighted-bcm-plane-major|weighted-bcm|bcm|equal-slot\n"
-                 "  Default: weighted-bcm-plane-major; weighted-bcm and bcm select row-major.\n"
-                 "  --pwm-bits N --pwm-lsb-ns N (weighted modes, same pulse weights)\n"
-                 "  --frame-pause-us N (optional blanked pause after each weighted cycle, 0..50000; default 0)\n"
-                 "  --no-rt (disable best-effort SCHED_FIFO + mlockall on weighted GPIO scanner)\n"
-                 "  --pio-oe (Pi 5 RP1 PIO DMA hardware-timed PIN_OE pulses for weighted modes; default off)\n"
-                 "    Uses /dev/pio0 (non-root via 'gpio' group); compare with/without --pio-oe for before/after.\n"
-                 "  --video-record (split/interleave MSB planes into evenly-weighted sub-frames for flicker-free\n"
-                 "    camera recording; weighted modes only; default off)\n"
-                 "  --auto-trim-dark (duty-compensated trimming of guaranteed-zero upper bitplanes at low\n"
-                 "    brightness to raise refresh rate while preserving visual brightness; weighted modes only;\n"
-                 "    default off)\n"
-                 "  Note: SCHED_FIFO/mlockall run non-root when CAP_SYS_NICE/CAP_IPC_LOCK (or rtprio/memlock\n"
-                 "  ulimits) are granted; otherwise a startup notice is printed and output continues normally.\n"
-                 "--color-curve cie|gamma (default cie) --gamma N (weighted GPIO requires Pi 5 RIO)\n"
-                 "--seconds N|-1|forever (default forever) --frames N --warmup N --lines N --dump rgba.bin\n"
-                 "-v, --verbose (live runtime dashboard on stderr, updates every 500 ms)\n"
-                 "--upload | --scene [--shadows] | --retained\n"
-                 "Text is composited AFTER the background (CPU, scene, upload, shader or video):\n"
-                 "  --text DIR | --font DIR (default assets/roboto; metrics.csv + glyph PNGs)\n"
-                 "  --text-message TEXT, -e TEXT (default NATIVE HUB75; '-' reads stdin)\n"
-                 "  --text-size N, -E N (0 < N <= 256 pixels; default 16)\n"
-                 "  --text-position X:Y (default 2:2) | --text-y N, -k N\n"
-                 "  --text-direction X:Y (components -1..1; default -1:0)\n"
-                 "  --text-speed N, -R N (pixels/sec; default 20; 0=static)\n"
-                 "  --text-color RRGGBB[AA] (default FFFFFFFF; optional # prefix)\n"
-                 "  --text-weight N (0 < N <= 4; default 1) --text-tracking N (-256..256)\n"
-                 "  --text-outline-color RRGGBB[AA] --text-outline-width N (0..1; default 0.1)\n"
-                 "  --text-style font:weight:color:outline_color:outline_width, -F (empty fields keep defaults)\n"
-                 "    A bare font name in -F resolves under assets/; --font/--text take a directory.\n"
-                 "  --text-sine frequency:amplitude:offset_speed, -W (default off)\n"
-                 "  --text-no-wrap (default wrapping); any text option enables text.\n"
-                 "  Without a background selector, text uses black; --lines N adds CPU lines.\n"
-                 "  Stdin: blank-line-delimited records, newlines flattened, EOF commits last record;\n"
-                 "    new records replace the message (max 65535 bytes), never block rendering.\n"
-                 "  Media --speed scales text animation too; --loop restarts its clock.\n"
-                 "--file PATH [--loop] (GPU build only; type selected by extension, case-insensitive)\n"
-                 "  Shader: .glsl .frag .fs; --shader-aa off|fxaa (default off)\n"
-                 "  Video: .mp4 .m4v .mkv .webm .mov .avi .mpg .mpeg .ts\n"
-                 "  --video-shader PATH (apply a GLSL shader to video frames on iChannel0; supports --shader-aa)\n"
-                 "  --loop repeats video playback");
-            return 0;
-        }
-        const char *option = argv[i];
-        if (++i >= argc)
-            return runtime_demo_argument_error(option, NULL);
-        if (!strcmp(option, "--shader-aa")) {
-            if (!strcmp(argv[i], "off")) shader_fxaa = false;
-            else if (!strcmp(argv[i], "fxaa")) shader_fxaa = true;
-            else return runtime_demo_argument_error(option, argv[i]);
-            shader_aa_set = true;
+        if (kind == OPT_DEMO) {
+            if (!strcmp(arg, "lines")) { scene = false; upload = false; }
+            else if (!strcmp(arg, "scene")) { scene = true; upload = false; }
+            else if (!strcmp(arg, "upload")) { scene = false; upload = true; }
+            else return runtime_demo_argument_error(option, arg);
+            demo_set = true;
             continue;
         }
-        if (!strcmp(option, "--output-mode")) {
-            if (!strcmp(argv[i], "equal-slot")) c.output_mode = H75_OUTPUT_EQUAL_SLOT;
-            else if (!strcmp(argv[i], "weighted-bcm") || !strcmp(argv[i], "bcm"))
-                c.output_mode = H75_OUTPUT_WEIGHTED_BCM;
-            else if (!strcmp(argv[i], "weighted-bcm-plane-major"))
+        if (kind == OPT_OUTPUT_MODE) {
+            if (!strcmp(arg, "plane-major"))
                 c.output_mode = H75_OUTPUT_WEIGHTED_BCM_PLANE_MAJOR;
-            else return runtime_demo_argument_error(option, argv[i]);
+            else if (!strcmp(arg, "row-major"))
+                c.output_mode = H75_OUTPUT_WEIGHTED_BCM;
+            else if (!strcmp(arg, "equal-slot"))
+                c.output_mode = H75_OUTPUT_EQUAL_SLOT;
+            else return runtime_demo_argument_error(option, arg);
             continue;
         }
-        if (!strcmp(option, "--color-curve")) {
-            if (!strcmp(argv[i], "cie")) c.color_curve = H75_COLOR_CIE;
-            else if (!strcmp(argv[i], "gamma")) c.color_curve = H75_COLOR_GAMMA;
-            else return runtime_demo_argument_error(option, argv[i]);
+        if (kind == OPT_COLOR_CURVE) {
+            if (!strcmp(arg, "cie")) c.color_curve = H75_COLOR_CIE;
+            else if (!strcmp(arg, "gamma")) c.color_curve = H75_COLOR_GAMMA;
+            else return runtime_demo_argument_error(option, arg);
             continue;
         }
         errno = 0;
         char *end = NULL;
-        if (!strcmp(option, "--speed")) {
-            speed = strtof(argv[i], &end);
+        if (kind == OPT_SPEED) {
+            speed = strtof(arg, &end);
             /* The CLI is built with -ffast-math: use bits, not isfinite(),
              * to reject NaN/Inf reliably before any output/GPIO is started. */
             uint32_t bits;
             memcpy(&bits, &speed, sizeof(bits));
-            if (errno || end == argv[i] || *end || (bits & 0x7f800000u) == 0x7f800000u ||
+            if (errno || end == arg || *end || (bits & 0x7f800000u) == 0x7f800000u ||
                 speed < .001f || speed > 100.f) {
-                fprintf(stderr, "runtime: --speed must be finite and in 0.001..100 (got '%s')\n", argv[i]);
+                fprintf(stderr, "runtime: %s must be finite and in 0.001..100 (got '%s')\n",
+                        option, arg);
                 return 2;
             }
             speed_set = true;
             continue;
         }
-        if (!strcmp(option, "--gamma")) {
-            c.gamma = strtof(argv[i], &end);
-            if (errno || end == argv[i] || *end)
-                return runtime_demo_argument_error(option, argv[i]);
+        if (kind == OPT_BLOOM) {
+            shader_bloom = strtof(arg, &end);
+            uint32_t bits;
+            memcpy(&bits, &shader_bloom, sizeof(bits));
+            if (errno || end == arg || *end || (bits & 0x7f800000u) == 0x7f800000u ||
+                shader_bloom < 0.f || shader_bloom > 4.f) {
+                fprintf(stderr, "runtime: %s must be finite and in 0..4 (got '%s')\n",
+                        option, arg);
+                return 2;
+            }
+            bloom_set = true;
             continue;
         }
-        if (!strcmp(option, "--seconds")) {
-            if (!strcmp(argv[i], "forever") || !strcmp(argv[i], "-1")) {
+        if (kind == OPT_BLOOM_THRESHOLD) {
+            bloom_threshold = strtof(arg, &end);
+            uint32_t bits;
+            memcpy(&bits, &bloom_threshold, sizeof(bits));
+            if (errno || end == arg || *end || (bits & 0x7f800000u) == 0x7f800000u ||
+                bloom_threshold < 0.f || bloom_threshold > 1.f) {
+                fprintf(stderr, "runtime: %s must be finite and in 0..1 (got '%s')\n",
+                        option, arg);
+                return 2;
+            }
+            bloom_threshold_set = true;
+            continue;
+        }
+        if (kind == OPT_GAMMA) {
+            c.gamma = strtof(arg, &end);
+            uint32_t bits;
+            memcpy(&bits, &c.gamma, sizeof(bits));
+            if (errno || end == arg || *end || (bits & 0x7f800000u) == 0x7f800000u)
+                return runtime_demo_argument_error(option, arg);
+            continue;
+        }
+        if (kind == OPT_SECONDS) {
+            if (!strcmp(arg, "forever") || !strcmp(arg, "-1")) {
                 seconds = -1;
                 continue;
             }
-            seconds = strtoll(argv[i], &end, 10);
-            if (errno || end == argv[i] || *end || seconds <= 0 || seconds > 1000000)
-                return runtime_demo_argument_error(option, argv[i]);
+            seconds = strtoll(arg, &end, 10);
+            if (errno || end == arg || *end || seconds <= 0 || seconds > 1000000)
+                return runtime_demo_argument_error(option, arg);
             continue;
         }
-        unsigned long value = strtoul(argv[i], &end, 10);
-        if (errno || !end || end == argv[i] || *end || value > UINT32_MAX || argv[i][0] == '-')
-            return runtime_demo_argument_error(option, argv[i]);
-        if (strcmp(option, "--pwm-lsb-ns") && value > 1000000)
-            return runtime_demo_argument_error(option, argv[i]);
-        if (!strcmp(option, "--width"))
-            c.width = (uint32_t)value;
-        else if (!strcmp(option, "--height"))
-            c.height = (uint32_t)value;
-        else if (!strcmp(option, "--ports")) {
-            c.ports = (uint32_t)value;
-            ports_set = true;
-        } else if (!strcmp(option, "--chains")) {
-            c.chains = (uint32_t)value;
-            chains_set = true;
-        }
-        else if (!strcmp(option, "--panel-width"))
-            c.panel_width = (uint32_t)value;
-        else if (!strcmp(option, "--panel-height"))
-            c.panel_height = (uint32_t)value;
-        else if (!strcmp(option, "--fps"))
-            c.fps = (uint32_t)value;
-        else if (!strcmp(option, "--brightness")) {
+        unsigned long value = strtoul(arg, &end, 10);
+        if (errno || !end || end == arg || *end || value > UINT32_MAX || arg[0] == '-')
+            return runtime_demo_argument_error(option, arg);
+        if (kind != OPT_PWM_LSB_NS && value > 1000000)
+            return runtime_demo_argument_error(option, arg);
+        switch (kind) {
+        case OPT_WIDTH: c.width = (uint32_t)value; break;
+        case OPT_HEIGHT: c.height = (uint32_t)value; break;
+        case OPT_PORTS: c.ports = (uint32_t)value; ports_set = true; break;
+        case OPT_CHAINS: c.chains = (uint32_t)value; chains_set = true; break;
+        case OPT_PANEL_WIDTH: c.panel_width = (uint32_t)value; break;
+        case OPT_PANEL_HEIGHT: c.panel_height = (uint32_t)value; break;
+        case OPT_FPS: c.fps = (uint32_t)value; break;
+        case OPT_BRIGHTNESS:
             if (value > 254) {
-                fprintf(stderr, "runtime: --brightness must be in 0..254 (got '%s')\n", argv[i]);
+                fprintf(stderr, "runtime: %s must be in 0..254 (got '%s')\n", option, arg);
                 return 2;
             }
             c.brightness = (uint32_t)value;
-        }
-        else if (!strcmp(option, "--dither") || !strcmp(option, "-l")) {
+            break;
+        case OPT_DITHER:
             if (value > 10) {
-                fprintf(stderr, "runtime: %s must be an integer in 0..10 (got '%s')\n", option, argv[i]);
+                fprintf(stderr, "runtime: %s must be an integer in 0..10 (got '%s')\n", option, arg);
                 return 2;
             }
             c.dither = (float)value;
-        }
-        else if (!strcmp(option, "--bit-depth"))
-            c.bit_depth = (uint32_t)value;
-        else if (!strcmp(option, "--pwm-bits"))
-            c.pwm_bits = (uint32_t)value;
-        else if (!strcmp(option, "--pwm-lsb-ns"))
-            c.pwm_lsb_ns = (uint32_t)value;
-        else if (!strcmp(option, "--frame-pause-us")) {
+            break;
+        case OPT_BIT_DEPTH: c.bit_depth = (uint32_t)value; break;
+        case OPT_PWM_BITS: c.pwm_bits = (uint32_t)value; break;
+        case OPT_PWM_LSB_NS: c.pwm_lsb_ns = (uint32_t)value; break;
+        case OPT_FRAME_PAUSE_US:
             if (value > 50000) {
-                fprintf(stderr, "runtime: --frame-pause-us must be in 0..50000 (got '%s')\n", argv[i]);
+                fprintf(stderr, "runtime: --frame-pause-us must be in 0..50000 (got '%s')\n", arg);
                 return 2;
             }
             c.frame_pause_us = (uint32_t)value;
-        }
-        else if (!strcmp(option, "--queue-depth"))
-            c.queue_depth = (uint32_t)value;
-        else if (!strcmp(option, "--frames")) {
-            if (!value) return runtime_demo_argument_error(option, argv[i]);
+            break;
+        case OPT_QUEUE_DEPTH: c.queue_depth = (uint32_t)value; break;
+        case OPT_FRAMES:
+            if (!value) return runtime_demo_argument_error(option, arg);
             frames = (unsigned)value;
-        }
-        else if (!strcmp(option, "--warmup"))
-            warmup = (unsigned)value;
-        else if (!strcmp(option, "--lines")) {
-            lines = (unsigned)value;
-            lines_set = true;
-        }
-        else {
-            fprintf(stderr, "runtime: unknown option '%s'; use --help\n", option);
-            return 2;
+            break;
+        case OPT_WARMUP: warmup = (unsigned)value; break;
+        case OPT_LINES: lines = (unsigned)value; lines_set = true; break;
+        default: break;
         }
     }
     if (c.output_mode != H75_OUTPUT_EQUAL_SLOT && c.quant_dither) {
-        fprintf(stderr, "runtime: temporal dithering requires --output-mode equal-slot; "
-                        "weighted-bcm supports spatial dithering only\n");
+        fprintf(stderr, "runtime: --temporal-dither requires --output-mode equal-slot; "
+                        "weighted modes support spatial dithering (-d/--dither) only\n");
         return 2;
     }
     if (c.pio_oe && !h75_output_is_weighted(c.output_mode)) {
         fprintf(stderr, "runtime: --pio-oe requires a weighted output mode "
-                        "(weighted-bcm or weighted-bcm-plane-major)\n");
+                        "(plane-major or row-major)\n");
         return 2;
     }
     if (c.video_record && !h75_output_is_weighted(c.output_mode)) {
-        fprintf(stderr, "runtime: --video-record requires a weighted output mode "
-                        "(weighted-bcm or weighted-bcm-plane-major)\n");
+        fprintf(stderr, "runtime: --camera-mode requires a weighted output mode "
+                        "(plane-major or row-major)\n");
         return 2;
     }
     if (c.auto_trim_dark && !h75_output_is_weighted(c.output_mode)) {
         fprintf(stderr, "runtime: --auto-trim-dark requires a weighted output mode "
-                        "(weighted-bcm or weighted-bcm-plane-major)\n");
+                        "(plane-major or row-major)\n");
         return 2;
     }
     if (speed_set && !media) {
@@ -668,12 +1062,28 @@ static int hub75_runtime_demo(int argc, char **argv) {
         fprintf(stderr, "runtime: --video-shader requires --file with a video\n");
         return 2;
     }
-    if (shader_aa_set && (!media || (video && !video_shader))) {
-        fprintf(stderr, "runtime: --shader-aa requires --file with a GLSL shader (or --video-shader)\n");
+    if (shader_fxaa && (!media || (video && !video_shader))) {
+        fprintf(stderr, "runtime: --fxaa requires --file with a GLSL shader (or --video-shader)\n");
         return 2;
     }
-    if (upload && (retained || media)) {
-        fprintf(stderr, "runtime: --upload cannot be combined with --retained or --file\n");
+    if (bloom_set && (!media || (video && !video_shader))) {
+        fprintf(stderr, "runtime: --bloom requires --file with a GLSL shader (or --video-shader)\n");
+        return 2;
+    }
+    if (bloom_threshold_set && shader_bloom <= 0.f) {
+        fprintf(stderr, "runtime: --bloom-threshold requires --bloom > 0\n");
+        return 2;
+    }
+    if (demo_set && media) {
+        fprintf(stderr, "runtime: --demo cannot be combined with --file\n");
+        return 2;
+    }
+    if (upload && retained) {
+        fprintf(stderr, "runtime: --demo upload cannot be combined with --retained\n");
+        return 2;
+    }
+    if (shadows && !scene) {
+        fprintf(stderr, "runtime: --shadows requires --demo scene\n");
         return 2;
     }
     if ((!chains_set && (!c.panel_width || !c.width || c.width % c.panel_width)) ||
@@ -693,7 +1103,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
     unsigned measured = 0;
     runtime_demo_dashboard dashboard = {0};
     const char *source = media ? media : scene ? "CPU scene" : upload ? "RGBA upload" :
-                         text_options.enabled && !lines_set ? text_options.font : "CPU drawlist";
+                         text_options.enabled && !lines_set && !demo_set ? text_options.font : "CPU drawlist";
     h75_status s = h75_runtime_create(&c, &r, &e);
     if (s)
         goto done;
@@ -751,7 +1161,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
             pixels[4 * i + 2] = (uint8_t)(i * 47);
             pixels[4 * i + 3] = 255;
         }
-    } else if (!media && (!text_options.enabled || lines_set))
+    } else if (!media && (!text_options.enabled || lines_set || demo_set))
         for (unsigned i = 0; i < lines; i++) {
             cmd = (h75_command){
                 .op = H75_LINE,
@@ -809,10 +1219,11 @@ static int hub75_runtime_demo(int argc, char **argv) {
     runtime_demo_dashboard_begin(&dashboard, verbose, r);
     if (media || retained) {
         if (video_shader)
-            s = h75_runtime_play_video_shader(r, media, video_shader, loop, speed, shader_fxaa,
-                                              overlay, &e);
-        else if (shader_fxaa)
-            s = h75_runtime_play_shader(r, media, speed, true, overlay, &e);
+            s = h75_runtime_play_video_shader_ex(r, media, video_shader, loop, speed, shader_fxaa,
+                                                 shader_bloom, bloom_threshold, overlay, &e);
+        else if (shader_fxaa || shader_bloom > 0.f)
+            s = h75_runtime_play_shader_ex(r, media, speed, shader_fxaa, shader_bloom,
+                                           bloom_threshold, overlay, &e);
         else if (media)
             s = h75_runtime_play_file(r, media, video, loop, speed, overlay, &e);
         else

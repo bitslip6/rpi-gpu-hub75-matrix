@@ -364,7 +364,7 @@ three-port topology, 11 bits, 130 ns, CIE and brightness 64:
 ```bash
 taskset -c 0-2 env PYTHONPATH=python python3 -m hub75gpu \
   --mode shader --file shaders/cartoon.glsl \
-  --gpio --acknowledge-wiring --gpio-cpu 3 \
+  --gpio --gpio-cpu 3 \
   --output-mode weighted-bcm \
   --pwm-bits 11 --pwm-lsb-ns 130 --color-curve cie --brightness 64 \
   --width 192 --height 192 --panel-width 64 --panel-height 64 \

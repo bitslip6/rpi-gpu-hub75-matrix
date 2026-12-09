@@ -89,34 +89,55 @@ static bool runtime_text_style(runtime_text_options *t, const char *value) {
 
 /* 0: not a text option, 1: handled, -1: argument error. */
 static int runtime_text_argument(runtime_text_options *t, int argc, char **argv, int *index) {
-    const char *option = argv[*index];
+    const char *raw = argv[*index];
+    char opt_buf[64];
+    const char *option = raw;
+    const char *inline_val = NULL;
+    if (!strncmp(raw, "--", 2)) {
+        const char *eq = strchr(raw, '=');
+        if (eq) {
+            size_t len = (size_t)(eq - raw);
+            if (len >= sizeof(opt_buf)) return 0;
+            memcpy(opt_buf, raw, len);
+            opt_buf[len] = '\0';
+            option = opt_buf;
+            inline_val = eq + 1;
+        }
+    }
     if (!strcmp(option, "--text-no-wrap")) {
+        if (inline_val) {
+            fprintf(stderr, "runtime: %s does not take a value; use --help\n", option);
+            return -1;
+        }
         t->enabled = true;
         t->wrap = 0;
         return 1;
     }
     enum { FONT, MESSAGE, SIZE, Y, POSITION, DIRECTION, SPEED, STYLE, SINE,
            COLOR, OUTLINE_COLOR, OUTLINE_WIDTH, WEIGHT, TRACKING } kind;
-    if (!strcmp(option, "--text") || !strcmp(option, "--font")) kind = FONT;
-    else if (!strcmp(option, "--text-message") || !strcmp(option, "-e")) kind = MESSAGE;
-    else if (!strcmp(option, "--text-size") || !strcmp(option, "-E")) kind = SIZE;
-    else if (!strcmp(option, "--text-y") || !strcmp(option, "-k")) kind = Y;
+    if (!strcmp(option, "--font")) kind = FONT;
+    else if (!strcmp(option, "--text") || !strcmp(option, "-t")) kind = MESSAGE;
+    else if (!strcmp(option, "--text-size")) kind = SIZE;
+    else if (!strcmp(option, "--text-y")) kind = Y;
     else if (!strcmp(option, "--text-position")) kind = POSITION;
     else if (!strcmp(option, "--text-direction")) kind = DIRECTION;
-    else if (!strcmp(option, "--text-speed") || !strcmp(option, "-R")) kind = SPEED;
-    else if (!strcmp(option, "--text-style") || !strcmp(option, "-F")) kind = STYLE;
-    else if (!strcmp(option, "--text-sine") || !strcmp(option, "-W")) kind = SINE;
+    else if (!strcmp(option, "--text-speed")) kind = SPEED;
+    else if (!strcmp(option, "--text-style")) kind = STYLE;
+    else if (!strcmp(option, "--text-sine")) kind = SINE;
     else if (!strcmp(option, "--text-color")) kind = COLOR;
     else if (!strcmp(option, "--text-outline-color")) kind = OUTLINE_COLOR;
     else if (!strcmp(option, "--text-outline-width")) kind = OUTLINE_WIDTH;
     else if (!strcmp(option, "--text-weight")) kind = WEIGHT;
     else if (!strcmp(option, "--text-tracking")) kind = TRACKING;
     else return 0;
-    if (++*index >= argc || !strncmp(argv[*index], "--", 2)) {
-        fprintf(stderr, "runtime: missing value for %s; use --help\n", option);
-        return -1;
+    const char *value = inline_val;
+    if (!value) {
+        if (++*index >= argc || !strncmp(argv[*index], "--", 2)) {
+            fprintf(stderr, "runtime: missing value for %s; use --help\n", option);
+            return -1;
+        }
+        value = argv[*index];
     }
-    const char *value = argv[*index];
     bool valid = false;
     switch (kind) {
     case FONT: valid = runtime_text_font(t, value, false); break;

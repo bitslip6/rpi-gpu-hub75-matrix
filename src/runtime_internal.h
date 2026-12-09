@@ -52,7 +52,8 @@ h75_status h75_list_execute(hub75_display_t *display, h75_resource *list, float 
 typedef struct h75_media h75_media;
 extern h75_status h75_media_open(h75_media **out, const char *path, const char *shader_path,
                                  bool video, uint32_t w, uint32_t h, bool preserve_aspect,
-                                 bool fxaa, bool rgb10a2, const atomic_bool *stop, h75_error *e)
+                                 bool fxaa, float bloom, float bloom_threshold, bool rgb10a2,
+                                 const atomic_bool *stop, h75_error *e)
     __attribute__((weak));
 extern bool h75_media_is_rgb10a2(const h75_media *m) __attribute__((weak));
 extern int h75_media_next(h75_media *m, uint8_t *rgba, float time, float dt, float *pts,

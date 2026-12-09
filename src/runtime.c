@@ -36,7 +36,7 @@ struct h75_runtime {
     h75_resource *content;
     char *path, *shader_path;
     bool video, loop, shader_fxaa;
-    float time_scale;
+    float time_scale, shader_bloom, shader_bloom_threshold;
     uint32_t *gpio;
     int gpio_model, lock_fd;
     h75_error worker_error;
@@ -1448,7 +1448,8 @@ static void *content_main(void *arg) {
     if (r->path)
         s = h75_media_open(&media, r->path, r->shader_path, r->video, r->config.width,
                            r->config.height, r->config.video_preserve_aspect, r->shader_fxaa,
-                           want_rgb10a2, &r->content_stop, &e);
+                           r->shader_bloom, r->shader_bloom_threshold, want_rgb10a2,
+                           &r->content_stop, &e);
     bool media_rgb10a2 = !s && media && h75_media_is_rgb10a2 && h75_media_is_rgb10a2(media);
     start = previous = h75_now_ns();
     if (s && !atomic_load(&r->stop) && !atomic_load(&r->content_stop))
@@ -1495,6 +1496,7 @@ static void *content_main(void *arg) {
                         s = h75_media_open(&media, r->path, r->shader_path, r->video,
                                            r->config.width, r->config.height,
                                            r->config.video_preserve_aspect, r->shader_fxaa,
+                                           r->shader_bloom, r->shader_bloom_threshold,
                                            want_rgb10a2, &r->content_stop, &e);
                         media_rgb10a2 =
                             !s && media && h75_media_is_rgb10a2 && h75_media_is_rgb10a2(media);
@@ -1555,11 +1557,20 @@ static void *content_main(void *arg) {
     atomic_store(&r->content_done, true);
     return NULL;
 }
+static bool is_finite_f32(float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return (bits & 0x7f800000u) != 0x7f800000u;
+}
 static h75_status play(h75_runtime *r, h75_resource *list, const char *path,
                        const char *shader_path, bool video, bool loop, float scale, bool fxaa,
-                       h75_error *e) {
-    if (!isfinite(scale) || scale < 0.001f || scale > 100)
+                       float bloom, float bloom_threshold, h75_error *e) {
+    if (!is_finite_f32(scale) || scale < 0.001f || scale > 100.f)
         return h75_fail(e, H75_INVALID, "time scale must be finite and in [0.001,100]");
+    if (!is_finite_f32(bloom) || bloom < 0.f || bloom > 4.f)
+        return h75_fail(e, H75_INVALID, "bloom strength must be finite and in [0,4]");
+    if (!is_finite_f32(bloom_threshold) || bloom_threshold < 0.f || bloom_threshold > 1.f)
+        return h75_fail(e, H75_INVALID, "bloom threshold must be finite and in [0,1]");
     if (!r)
         return h75_fail(e, H75_INVALID, "null runtime");
     if (pthread_mutex_trylock(&r->join_mutex))
@@ -1604,6 +1615,8 @@ static h75_status play(h75_runtime *r, h75_resource *list, const char *path,
     r->video = video;
     r->loop = loop;
     r->shader_fxaa = fxaa;
+    r->shader_bloom = bloom;
+    r->shader_bloom_threshold = bloom_threshold;
     r->time_scale = scale;
     pthread_mutex_lock(&r->error_mutex);
     memset(&r->worker_error, 0, sizeof(r->worker_error));
@@ -1632,28 +1645,41 @@ done:
 h75_status h75_runtime_play(h75_runtime *r, h75_resource *list, h75_error *e) {
     if (!list)
         return h75_fail(e, H75_INVALID, "null retained draw list");
-    return play(r, list, NULL, NULL, false, false, 1, false, e);
+    return play(r, list, NULL, NULL, false, false, 1.f, false, 0.f, 0.65f, e);
 }
 h75_status h75_runtime_play_file(h75_runtime *r, const char *path, bool video, bool loop,
                                  float scale, h75_resource *overlay, h75_error *e) {
     if (!path || !path[0])
         return h75_fail(e, H75_INVALID, "empty media path");
-    return play(r, overlay, path, NULL, video, loop, scale, false, e);
+    return play(r, overlay, path, NULL, video, loop, scale, false, 0.f, 0.65f, e);
 }
 h75_status h75_runtime_play_shader(h75_runtime *r, const char *path, float scale, bool fxaa,
                                    h75_resource *overlay, h75_error *e) {
+    return h75_runtime_play_shader_ex(r, path, scale, fxaa, 0.f, 0.65f, overlay, e);
+}
+h75_status h75_runtime_play_shader_ex(h75_runtime *r, const char *path, float scale, bool fxaa,
+                                      float bloom, float bloom_threshold, h75_resource *overlay,
+                                      h75_error *e) {
     if (!path || !path[0])
         return h75_fail(e, H75_INVALID, "empty shader path");
-    return play(r, overlay, path, NULL, false, false, scale, fxaa, e);
+    return play(r, overlay, path, NULL, false, false, scale, fxaa, bloom, bloom_threshold, e);
 }
 h75_status h75_runtime_play_video_shader(h75_runtime *r, const char *video_path,
                                          const char *shader_path, bool loop, float scale,
                                          bool fxaa, h75_resource *overlay, h75_error *e) {
+    return h75_runtime_play_video_shader_ex(r, video_path, shader_path, loop, scale, fxaa, 0.f,
+                                            0.65f, overlay, e);
+}
+h75_status h75_runtime_play_video_shader_ex(h75_runtime *r, const char *video_path,
+                                            const char *shader_path, bool loop, float scale,
+                                            bool fxaa, float bloom, float bloom_threshold,
+                                            h75_resource *overlay, h75_error *e) {
     if (!video_path || !video_path[0])
         return h75_fail(e, H75_INVALID, "empty video path");
     if (!shader_path || !shader_path[0])
         return h75_fail(e, H75_INVALID, "empty shader path");
-    return play(r, overlay, video_path, shader_path, true, loop, scale, fxaa, e);
+    return play(r, overlay, video_path, shader_path, true, loop, scale, fxaa, bloom,
+                bloom_threshold, e);
 }
 h75_status h75_runtime_content_ready(h75_runtime *r, int timeout, h75_error *e) {
     if (!r)
