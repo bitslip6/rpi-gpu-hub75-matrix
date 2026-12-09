@@ -128,7 +128,7 @@ JPEG_FOUND      := $(shell test "$(JPEG_PKG)" != "none" && echo yes || echo no)
 EFENCE_FOUND    := $(shell echo "int main(){}" | $(CC) -x c - -o /dev/null -lefence >/dev/null 2>&1 && echo yes || echo no)
 EFENCE_LIB      := $(if $(filter yes,$(EFENCE_FOUND)),-lefence,)
 
-.PHONY: all lib libgpu static clean distclean install uninstall check-libs example scratch print-vars debug perf example-debug example-perf example-fast test-sampler pio-dma-bench pio-clock-scope pio-hub75-scope
+.PHONY: all lib libgpu static clean distclean install uninstall check-libs example examples scratch print-vars debug perf example-debug example-perf example-fast test-sampler pio-dma-bench pio-clock-scope pio-hub75-scope
 
 all: check-libs $(LIB_NO_GPU) $(LIB_GPU) 
 ifeq ($(BUILD),debug)
@@ -163,9 +163,19 @@ $(BUILDDIR):
 	$(Q)mkdir -p $(BUILDDIR)
 
 check-libs:
-	$(Q)for pkg in $(PKG_GPU) $(PKG_FFMPEG); do \
-		$(PKG_CONFIG) --exists $$pkg || { echo "Missing GPU dependency: $$pkg" >&2; exit 1; }; \
-	done
+	$(Q)missing=""; \
+	for pkg in $(PKG_GPU) $(PKG_FFMPEG); do \
+		$(PKG_CONFIG) --exists $$pkg || missing="$$missing $$pkg"; \
+	done; \
+	if [ -n "$$missing" ]; then \
+		echo "Missing GPU/media build dependencies:$$missing" >&2; \
+		echo "Install on Debian/Ubuntu/Raspberry Pi OS with:" >&2; \
+		echo "  sudo apt install build-essential pkg-config libpng-dev libjpeg-dev \\" >&2; \
+		echo "    libgles2-mesa-dev libgbm-dev libegl1-mesa-dev \\" >&2; \
+		echo "    libavcodec-dev libavformat-dev libswscale-dev libavutil-dev" >&2; \
+		echo "Or build the CPU-only library with: make lib" >&2; \
+		exit 1; \
+	fi
 
 # Shared libs
 $(LIB_NO_GPU): $(OBJ_COMMON) | $(BUILDDIR)
@@ -181,27 +191,14 @@ $(STATIC_LIB): $(OBJ_COMMON)
 	@echo "[AR ] $@"
 	$(Q)$(AR) rcs $@ $(OBJ_COMMON)
 
-# Example program
+# Example program (native runtime CLI)
 # Fast path: link against already-installed libs (e.g. /usr/local/lib) if USE_SYSTEM_LIBS=1
 #   make USE_SYSTEM_LIBS=1 example
-# Convenience alias:
 example-fast:
 	$(MAKE) USE_SYSTEM_LIBS=1 example
 
-ifeq ($(USE_SYSTEM_LIBS),1)
-SYSTEM_LIBDIR ?= $(LIBDIR)
-example: example.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h
-	@echo "[CC ] $@ (system libs)"
-	$(Q)$(CC) $(CFLAGS) -Wl,-rpath,$(SYSTEM_LIBDIR) -o $@ $< \
-		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
-else
-example: example.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h $(LIB_GPU)
-	@echo "[CC ] $@ (local libs)"
-	$(Q)$(CC) $(CFLAGS) -L. -Wl,-rpath,'$$ORIGIN' -o $@ $< \
-		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
-endif
+example: example-runtime
 
-# Debug example (links with Electric Fence if available)
 # Convenience wrappers that invoke recursive make with BUILD override
 debug:
 	$(MAKE) BUILD=debug clean all example
@@ -256,7 +253,7 @@ uninstall:
 	@echo "[UNINSTALL] removing libs + headers"
 	$(Q)rm -f $(DESTDIR)$(LIBDIR)/$(LIB_NO_GPU) $(DESTDIR)$(LIBDIR)/$(LIB_GPU)
 	$(Q)rm -f $(DESTDIR)$(LIBDIR)/pkgconfig/rpihub75.pc $(DESTDIR)$(LIBDIR)/pkgconfig/rpihub75_gpu.pc
-	$(Q)rm -f $(DESTDIR)$(INCLUDEDIR)/hub75_runtime.h $(DESTDIR)$(INCLUDEDIR)/lists.h $(DESTDIR)$(INCLUDEDIR)/debug.h
+	$(Q)rm -f $(DESTDIR)$(INCLUDEDIR)/hub75_runtime.h $(DESTDIR)$(INCLUDEDIR)/weighted_bcm.h $(DESTDIR)$(INCLUDEDIR)/lists.h $(DESTDIR)$(INCLUDEDIR)/debug.h
 	$(Q)rm -f $(DESTDIR)$(INCLUDEDIR)/rpihub75.h \
 	              $(DESTDIR)$(INCLUDEDIR)/util.h \
 	              $(DESTDIR)$(INCLUDEDIR)/gpu.h \
@@ -290,8 +287,8 @@ $(BUILDDIR)/runtime.o $(BUILDDIR)/render_commands.o $(BUILDDIR)/runtime_media.o 
 # Convenience meta targets
 .PHONY: test run
 
-run: example
-	./example -h || true
+run: example-runtime
+	./$(BUILDDIR)/example_runtime -h
 
 # Native library tests are pin-free, but exercise ARM SIMD on an ARM64 runner.
 test: test-runtime-dashboard test-gpio-affinity test-gpio-rt test-pio-oe test-legacy-affinity test-runtime test-rio-scan test-compositor-sine test-row-address test-weighted-bcm test-weighted-rio test-weighted-delivery test-sampler test-video-fit
@@ -315,11 +312,48 @@ $(BUILDDIR)/test_runtime_dashboard: tests/unit/test_runtime_dashboard.c examples
 test-runtime-dashboard: $(BUILDDIR)/test_runtime_dashboard
 	$(Q)./$<
 
-$(BUILDDIR)/example_runtime: examples/runtime.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h $(LIB_GPU) Makefile
+ifeq ($(USE_SYSTEM_LIBS),1)
+SYSTEM_LIBDIR ?= $(LIBDIR)
+$(BUILDDIR)/example_runtime: examples/runtime.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h Makefile | $(BUILDDIR)
+	@echo "[CC ] $@ (system libs)"
+	$(Q)$(CC) $(CFLAGS) -Iexamples -L$(SYSTEM_LIBDIR) -Wl,-rpath,$(SYSTEM_LIBDIR) -o $@ $< \
+		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
+else
+$(BUILDDIR)/example_runtime: examples/runtime.c examples/runtime_demo.h examples/runtime_dashboard_metrics.h examples/runtime_text.h $(LIB_GPU) Makefile | $(BUILDDIR)
+	@echo "[CC ] $@"
 	$(Q)$(CC) $(CFLAGS) -Iexamples -L$(dir $(LIB_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -o $@ $< \
 		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
+endif
 
 example-runtime: check-libs $(BUILDDIR)/example_runtime
+
+# Standalone C starter programs (examples/c_*.c)
+C_STARTER_CPU = $(BUILDDIR)/c_pixel_buffer
+C_STARTER_GPU = $(BUILDDIR)/c_shader $(BUILDDIR)/c_video
+
+ifeq ($(USE_SYSTEM_LIBS),1)
+$(BUILDDIR)/c_pixel_buffer: examples/c_pixel_buffer.c Makefile | $(BUILDDIR)
+	@echo "[CC ] $@ (system libs)"
+	$(Q)$(CC) $(CFLAGS) -L$(SYSTEM_LIBDIR) -Wl,-rpath,$(SYSTEM_LIBDIR) -o $@ $< \
+		-l$(LIB_BASENAME)$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_PNG) $(LDLIBS_JPEG)
+
+$(BUILDDIR)/c_%: examples/c_%.c Makefile | $(BUILDDIR)
+	@echo "[CC ] $@ (system libs)"
+	$(Q)$(CC) $(CFLAGS) -L$(SYSTEM_LIBDIR) -Wl,-rpath,$(SYSTEM_LIBDIR) -o $@ $< \
+		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
+else
+$(BUILDDIR)/c_pixel_buffer: examples/c_pixel_buffer.c $(LIB_NO_GPU) Makefile | $(BUILDDIR)
+	@echo "[CC ] $@"
+	$(Q)$(CC) $(CFLAGS) -L$(dir $(LIB_NO_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -o $@ $< \
+		-l$(LIB_BASENAME)$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_PNG) $(LDLIBS_JPEG)
+
+$(BUILDDIR)/c_%: examples/c_%.c $(LIB_GPU) Makefile | $(BUILDDIR)
+	@echo "[CC ] $@"
+	$(Q)$(CC) $(CFLAGS) -L$(dir $(LIB_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -o $@ $< \
+		-l$(LIB_BASENAME)_gpu$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_FFMPEG) $(LDLIBS_GPU) $(LDLIBS_PNG) $(LDLIBS_JPEG)
+endif
+
+examples: check-libs $(C_STARTER_CPU) $(C_STARTER_GPU)
 AFFINITY_TEST_SOURCES = src/gpio_affinity.c tests/unit/fake_gpio_affinity.c
 AFFINITY_TEST_DEPS = $(AFFINITY_TEST_SOURCES) include/gpio_affinity.h tests/unit/fake_gpio_affinity.h
 AFFINITY_TEST_FLAGS = -UNDEBUG -DH75_AFFINITY_TESTING -Itests/unit
