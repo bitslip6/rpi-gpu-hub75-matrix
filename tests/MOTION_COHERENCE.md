@@ -56,7 +56,7 @@ on CPUs0–2. Isolation/IRQ policy remains separate deployment configuration.
 FPS=100
 taskset -c 0-2 env PYTHONPATH=python python3 -m hub75gpu \
   --mode shader --file shaders/motion_coherence.glsl \
-  --gpio --acknowledge-wiring \
+  --gpio \
   --output-mode weighted-bcm \
   --pwm-bits 11 --pwm-lsb-ns 130 --color-curve cie \
   --brightness 64 \

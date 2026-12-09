@@ -1,7 +1,37 @@
-# Native runtime example
+# Native runtime examples
+
+## Standalone C starter templates
+
+Three standalone C programs demonstrate the modern `include/hub75_runtime.h` API
+and default to `-W 64 -H 64 --gpio` (launch with `taskset -c 0-2` on Pi 5, or pass `--offscreen`
+to run without panels). Each accepts `-W`/`-H`, `--panel-width`/`--panel-height`, `-c`/`-p`,
+`-f`/`--fps`, `-b`/`--brightness`, `--output-mode`, `--panel-order`, and `--mapping`, and prints
+the active settings plus common options on startup:
+
+- `examples/c_pixel_buffer.c` — Fill an RGBA pixel buffer in C and push frames via `h75_runtime_upload_frame()`.
+- `examples/c_shader.c` — Play a GLSL shader via `h75_runtime_play_shader()` with FXAA and an SDF text overlay.
+- `examples/c_video.c` — Loop a local video via `h75_runtime_play_file()` or `h75_runtime_play_video_shader()` (`--crt`).
+
+Build in-repo or standalone via `pkg-config`:
+
+```sh
+make examples
+taskset -c 0-2 ./build/release/c_pixel_buffer
+taskset -c 0-2 ./build/release/c_shader
+taskset -c 0-2 ./build/release/c_video /path/to/clip.mp4 --crt --preserve-aspect
+
+# Offscreen (no panels):
+./build/release/c_pixel_buffer --offscreen
+
+# Standalone (after `sudo make install`):
+gcc examples/c_pixel_buffer.c $(pkg-config --cflags --libs rpihub75_gpu) -o my_app
+```
+
+## Full runtime CLI (`example_runtime`)
 
 Build with `make example-runtime`; run `./build/release/example_runtime --help`
-for the full CLI. Commands below are **offscreen** and do not drive GPIO.
+for common options or `--help-all` for the full reference. Commands below are
+**offscreen** and do not drive GPIO.
 
 ## Text overlays
 
@@ -15,79 +45,75 @@ Shader with scrolling text:
 
 ```sh
 ./build/release/example_runtime --offscreen \
-  --width 128 --height 128 --fps 120 --file shaders/cartoon.glsl \
-  --text-message 'Hello, HUB75!' --font assets/roboto \
+  -W 128 -H 128 -f 120 -i shaders/cartoon.glsl \
+  -t 'Hello, HUB75!' --font assets/roboto \
   --text-size 32 --text-position 128:40 --text-speed 64 \
   --text-color 80ff80 --text-outline-color 004080 --text-outline-width 0.1
 ```
 
-The legacy text flags are also accepted:
+Or with the compact `--text-style` and `--text-sine` options:
 
 ```sh
 ./build/release/example_runtime --offscreen \
-  --width 128 --height 128 --file shaders/cartoon.glsl \
-  -e 'Hello, HUB75!' -E 32 -k 40 -R 64 \
-  -F roboto:1.2:80ff80:004080:0.1 -W 2:12:1
+  -W 128 -H 128 -i shaders/cartoon.glsl \
+  -t 'Hello, HUB75!' --text-size 32 --text-y 40 --text-speed 64 \
+  --text-style roboto:1.2:80ff80:004080:0.1 --text-sine 2:12:1
 ```
 
-Video uses the same overlay options; replace `--file` with a video path and add
-`--loop` if needed. Media `--speed` scales the overlay clock as well as the
+Video uses the same overlay options; replace `-i`/`--file` with a video path and add
+`-l`/`--loop` if needed. Media `-s`/`--speed` scales the overlay clock as well as the
 background; looping a video resets that clock.
 
 CPU scene with static text:
 
 ```sh
-./build/release/example_runtime --offscreen --scene --retained \
-  --width 128 --height 128 --text-message 'HUB75' \
+./build/release/example_runtime --offscreen --demo scene --retained \
+  -W 128 -H 128 -t 'HUB75' \
   --text-size 24 --text-position 8:8 --text-speed 0
 ```
 
-Standalone text (black background) and the original font-directory syntax:
+Standalone text (black background):
 
 ```sh
-./build/release/example_runtime --offscreen --text assets/roboto --retained
+./build/release/example_runtime --offscreen --font assets/roboto --retained
 ```
 
 Any text option enables text. With no background selector, the background is
-black. Add `--lines N` for the CPU line demo behind the text, or select `--scene`,
-`--upload`, or `--file`.
+black. Add `--lines N` for the CPU line demo behind the text, or select
+`--demo scene`, `--demo upload`, or `-i`/`--file`.
 
 ### Options
 
-| Long option | Legacy alias | Meaning / default |
+| Option | Short | Meaning / default |
 |---|---|---|
-| `--text DIR`, `--font DIR` | | Font directory containing metrics.csv and glyph PNGs; assets/roboto |
-| `--text-message TEXT` | `-e` | Message; NATIVE HUB75. `-` reads stdin |
-| `--text-size N` | `-E` | Line height in pixels, greater than 0 through 256; default 16 |
-| `--text-position X:Y` | | Initial position; 2:2 |
-| `--text-y N` | `-k` | Set only the vertical position |
-| `--text-direction X:Y` | | Direction components in -1..1; -1:0 (leftward) |
-| `--text-speed N` | `-R` | Pixels/second; 20. Zero makes text static |
-| `--text-color RRGGBB[AA]` | | Fill color; FFFFFFFF |
-| `--text-weight N` | | Weight, greater than 0 through 4; 1 |
-| `--text-tracking N` | | Glyph spacing, -256..256; 0 |
-| `--text-outline-color RRGGBB[AA]` | | Outline color; 000000FF |
-| `--text-outline-width N` | | Normalized width, 0..1; 0.1. Zero disables outline |
-| `--text-style font:weight:color:outline_color:outline_width` | `-F` | Set multiple style fields; empty fields preserve previous values |
-| `--text-sine frequency:amplitude:offset_speed` | `-W` | Vertical wave; disabled by default (zero amplitude) |
+| `--text TEXT` | `-t` | Message; `NATIVE HUB75`. `-` reads stdin |
+| `--font DIR` | | Font directory containing `metrics.csv` and glyph PNGs; `assets/roboto` |
+| `--text-size N` | | Line height in pixels, `0 < N <= 256`; default `16` |
+| `--text-position X:Y` | | Initial position; `2:2` |
+| `--text-y N` | | Set only the vertical position |
+| `--text-direction X:Y` | | Direction components in `-1..1`; `-1:0` (leftward) |
+| `--text-speed N` | | Pixels/second; `20`. Zero makes text static |
+| `--text-color RRGGBB[AA]` | | Fill color; `FFFFFFFF` |
+| `--text-weight N` | | Weight, `0 < N <= 4`; `1` |
+| `--text-tracking N` | | Glyph spacing, `-256..256`; `0` |
+| `--text-outline-color RRGGBB[AA]` | | Outline color; `000000FF` |
+| `--text-outline-width N` | | Normalized width, `0..1`; `0.1`. Zero disables outline |
+| `--text-style font:weight:color:outline_color:outline_width` | | Set multiple style fields; empty fields preserve previous values |
+| `--text-sine frequency:amplitude:offset_speed` | | Vertical wave; disabled by default (zero amplitude) |
 | `--text-no-wrap` | | Disable wrapping; enabled by default |
 
 Colors optionally accept a `#` prefix (quote it in a shell). Six digits imply
 opaque alpha; eight digits specify alpha explicitly. Fill and outline have
-independent alpha. Font names in `--text-style`/`-F` resolve under `assets/`
-unless they contain `/`; `--font` and `--text` always take a directory path.
+independent alpha. Font names in `--text-style` resolve under `assets/`
+unless they contain `/`; `--font` always takes a directory path.
 Numeric text arguments reject NaN, infinity, out-of-range values, and malformed
 colon-separated fields before the runtime starts.
-
-The aliases preserve the old option meanings, but defaults follow the native
-runtime demo (16px size, 20px/sec, position 2:2), not the old shader overlay.
-Specify `-E 64 -R 128 -k 0` if you want those old overlay settings.
 
 ### Stdin updates
 
 ```sh
 printf 'Hello\nworld\n\n' | ./build/release/example_runtime --offscreen \
-  --retained -e - -E 24 -R 0
+  --retained -t - --text-size 24 --text-speed 0
 ```
 
 Blank lines delimit messages, embedded newlines become spaces, and EOF commits

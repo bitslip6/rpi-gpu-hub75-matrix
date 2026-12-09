@@ -47,7 +47,7 @@ while (($#)); do
     esac
 done
 for option in "${extra[@]}"; do
-    [[ $option != --frames ]] || fail '--frames is managed by the script; use --duration instead'
+    [[ $option != --frames && $option != -n ]] || fail '--frames/-n is managed by the script; use --duration instead'
 done
 [[ -z $duration || $duration =~ ^[1-9][0-9]*$ ]] || fail '--duration must be a positive integer'
 [[ -x $binary ]] || fail "runtime not executable: $binary (build with make example-runtime)"
@@ -55,7 +55,7 @@ done
 command -v fortune >/dev/null || fail 'fortune is not installed or not on PATH'
 
 # Use an absolute default font path without changing the caller's working directory.
-args=(--width 192 --height 192 --fps 90 --gpio --output-mode bcm
+args=(--width 192 --height 192 --fps 90 --gpio --output-mode row-major
       --font "$root/assets/roboto" --text-position 220:64 --text-size 64
       --text-speed 70 --text-sine 0.9:8:1.1)
 if [[ -n $media ]]; then
@@ -88,7 +88,7 @@ while true; do
     # Omit --frames: the default is unlimited, but explicit zero is invalid.
     # Final options enforce restart-per-fortune playback with a time limit.
     "$binary" "${args[@]}" "${extra[@]}" \
-        -e "$message" --text-no-wrap --warmup 0 --seconds "$seconds" &
+        --text "$message" --text-no-wrap --warmup 0 --seconds "$seconds" &
     child=$!
     status=0
     wait "$child" || status=$?
