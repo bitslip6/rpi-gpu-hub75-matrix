@@ -1028,24 +1028,30 @@ class Display:
         return Playback(self, self._generation)
 
     def play_shader(self, path: os.PathLike[str] | str, *, time_scale: float = 1,
-                    fxaa: bool = False, overlay: DrawList | None = None) -> Playback:
+                    fxaa: bool = False, bloom: float = 0.0, bloom_threshold: float = 0.65,
+                    overlay: DrawList | None = None) -> Playback:
         self._check()
         self._runtime.play_shader(os.fspath(path), time_scale, fxaa,
-                                  None if overlay is None else overlay._handle)
+                                  None if overlay is None else overlay._handle,
+                                  bloom, bloom_threshold)
         self._generation += 1
         return Playback(self, self._generation)
 
     def play_video(self, path: os.PathLike[str] | str, *, loop: bool = False,
                    time_scale: float = 1, overlay: DrawList | None = None,
                    shader: os.PathLike[str] | str | None = None,
-                   fxaa: bool = False) -> Playback:
+                   fxaa: bool = False, bloom: float = 0.0,
+                   bloom_threshold: float = 0.65) -> Playback:
         if shader is None:
             if fxaa:
                 raise ValueError("fxaa requires a shader")
+            if not (bloom == 0.0):
+                raise ValueError("bloom requires a shader")
             return self._play_file(path, True, loop, time_scale, overlay)
         self._check()
         self._runtime.play_video_shader(os.fspath(path), os.fspath(shader), loop, time_scale,
-                                        fxaa, None if overlay is None else overlay._handle)
+                                        fxaa, None if overlay is None else overlay._handle,
+                                        bloom, bloom_threshold)
         self._generation += 1
         return Playback(self, self._generation)
 

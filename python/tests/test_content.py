@@ -335,6 +335,74 @@ class ShaderTests(unittest.TestCase):
             self.assertEqual(aa[-row:], bytes([0, 0, 0, 64]) * 128)
             self.assertEqual(aa[3::4], off[3::4])
 
+    def test_shader_bloom_glows_scales_with_strength_threshold_and_fxaa(self):
+        with tempfile.TemporaryDirectory() as td:
+            # Bright 4x4 white square centered in a 64x64 black frame.
+            bright = Path(td) / "spot.glsl"
+            bright.write_text(
+                "void mainImage(out vec4 c, in vec2 p) {\n"
+                "    vec2 d = abs(p - iResolution.xy * 0.5);\n"
+                "    float on = step(max(d.x, d.y), 2.0);\n"
+                "    c = vec4(vec3(on), 0.75);\n"
+                "}\n"
+            )
+            # Mid-bright 4x4 square (0.45) to verify bright-pass threshold gating.
+            mid = Path(td) / "mid_spot.glsl"
+            mid.write_text(
+                "void mainImage(out vec4 c, in vec2 p) {\n"
+                "    vec2 d = abs(p - iResolution.xy * 0.5);\n"
+                "    float on = step(max(d.x, d.y), 2.0);\n"
+                "    c = vec4(vec3(on * 0.45), 1.0);\n"
+                "}\n"
+            )
+            config = h.DisplayConfig(width=64, height=64, offscreen=True, fps=120)
+
+            def render_once(shader_path, **kwargs):
+                with h.Display(config) as d:
+                    p = d.play_shader(shader_path, **kwargs)
+                    p.ready(10)
+                    deadline = time.monotonic() + 3
+                    while d.stats()["consumed"] == 0:
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    p.stop(3)
+                    return d.snapshot()
+
+            off = render_once(bright)
+            zero = render_once(bright, bloom=0.0)
+            low = render_once(bright, bloom=0.5)
+            high = render_once(bright, bloom=1.5)
+            combo = render_once(bright, fxaa=True, bloom=1.0)
+            self.assertEqual(off, zero)
+
+            # Halo pixel 3 px outside the 4x4 square: black without bloom,
+            # glows with bloom, and scales monotonically with bloom strength.
+            halo_off = (32 * 64 + 36) * 4
+            self.assertEqual(off[halo_off:halo_off + 3], bytes((0, 0, 0)))
+            self.assertGreater(low[halo_off], 0)
+            self.assertGreater(high[halo_off], low[halo_off])
+            self.assertGreater(combo[halo_off], 0)
+            # Far corner remains clean black and alpha channel is preserved.
+            self.assertEqual(high[:3], bytes((0, 0, 0)))
+            self.assertEqual(low[3::4], off[3::4])
+            self.assertEqual(combo[3::4], off[3::4])
+
+            # Threshold controls whether mid-bright (0.45) features bloom.
+            mid_high_thresh = render_once(mid, bloom=1.5, bloom_threshold=0.8)
+            mid_low_thresh = render_once(mid, bloom=1.5, bloom_threshold=0.2)
+            self.assertEqual(mid_high_thresh[halo_off], 0)
+            self.assertGreater(mid_low_thresh[halo_off], 0)
+
+            # Invalid bloom / threshold values are rejected before starting playback.
+            with h.Display(config) as d:
+                for bad in ({"bloom": -0.1}, {"bloom": 4.5}, {"bloom": float("nan")},
+                            {"bloom": float("inf")}, {"bloom": 1.0, "bloom_threshold": -0.1},
+                            {"bloom": 1.0, "bloom_threshold": 1.1},
+                            {"bloom": 1.0, "bloom_threshold": float("nan")}):
+                    with self.subTest(bad=bad):
+                        with self.assertRaises(ValueError):
+                            d.play_shader(bright, **bad)
+
     def test_missing_and_fourth_channel_are_safe(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "channels.glsl"

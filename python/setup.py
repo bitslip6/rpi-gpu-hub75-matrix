@@ -1,6 +1,7 @@
 """PEP 517 integration. The renderer is built by the root Makefile, not duplicated.
 
-HUB75_BACKEND=cpu|gpu (default cpu)
+HUB75_BACKEND=auto|cpu|gpu (default auto: uses gpu when GLES/EGL/GBM + FFmpeg
+pkg-config packages are present, otherwise falls back to cpu).
 HUB75_SYSTEM_LIBDIR=/absolute/path selects deployment-managed libraries instead
 of the supported private .libs layout. HUB75_CFLAGS_CPU defaults to portable code.
 """
@@ -10,19 +11,50 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.sdist import sdist
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE / "native" if (HERE / "native" / "Makefile").exists() else HERE.parent
-BACKEND = os.environ.get("HUB75_BACKEND", "cpu")
-if BACKEND not in ("cpu", "gpu"):
-    raise RuntimeError("HUB75_BACKEND must be cpu or gpu")
-LIBRARY = "rpihub75_gpu" if BACKEND == "gpu" else "rpihub75"
 SYSTEM = os.environ.get("HUB75_SYSTEM_LIBDIR")
 if SYSTEM and not Path(SYSTEM).is_absolute():
     raise RuntimeError("HUB75_SYSTEM_LIBDIR must be absolute")
+
+_GPU_PKGS = ("glesv2", "gbm", "egl", "libavcodec", "libavformat", "libswscale", "libavutil")
+
+
+def _resolve_backend(requested: str, system_libdir: str | None) -> str:
+    if requested in ("cpu", "gpu"):
+        return requested
+    if requested != "auto":
+        raise RuntimeError("HUB75_BACKEND must be auto, cpu, or gpu")
+    if system_libdir:
+        selected = "gpu" if (Path(system_libdir) / "librpihub75_gpu.so").exists() else "cpu"
+        print(f"[hub75gpu] HUB75_BACKEND=auto -> {selected} (from HUB75_SYSTEM_LIBDIR)",
+              file=sys.stderr)
+        return selected
+    pkg_config = os.environ.get("PKG_CONFIG", "pkg-config")
+    if shutil.which(pkg_config) is None:
+        print("[hub75gpu] HUB75_BACKEND=auto -> cpu (pkg-config not found; set HUB75_BACKEND=gpu after installing dev libs)",
+              file=sys.stderr)
+        return "cpu"
+    missing = [
+        pkg for pkg in _GPU_PKGS
+        if subprocess.run([pkg_config, "--exists", pkg],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0
+    ]
+    if missing:
+        print(f"[hub75gpu] HUB75_BACKEND=auto -> cpu (missing pkg-config: {', '.join(missing)}; "
+              "install GPU/FFmpeg dev libs for shader/video support)", file=sys.stderr)
+        return "cpu"
+    print("[hub75gpu] HUB75_BACKEND=auto -> gpu (GLES/EGL/GBM + FFmpeg detected)", file=sys.stderr)
+    return "gpu"
+
+
+BACKEND = _resolve_backend(os.environ.get("HUB75_BACKEND", "auto"), SYSTEM)
+LIBRARY = "rpihub75_gpu" if BACKEND == "gpu" else "rpihub75"
 
 
 class NativeBuild(build_ext):

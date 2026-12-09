@@ -1,6 +1,7 @@
-"""Safe-by-default HUB75 runtime CLI: python -m hub75gpu --help.
+"""HUB75 runtime CLI: python -m hub75gpu --help.
 
-Offscreen by default; physical output requires --gpio --acknowledge-wiring.
+Mirrors example_runtime: physical Pi 5 GPIO output is the default; pass
+--offscreen to render without opening GPIO.
 """
 from __future__ import annotations
 
@@ -10,6 +11,8 @@ import fcntl
 import math
 import os
 from pathlib import Path
+import platform
+import resource
 import selectors
 import struct
 import sys
@@ -21,7 +24,7 @@ import hub75gpu as h
 
 _SHADER_EXTENSIONS = frozenset({".glsl", ".frag", ".fs"})
 _VIDEO_EXTENSIONS = frozenset({
-    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".mpg", ".mpeg", ".ts",
+    ".mp4", ".m4v", ".mkv", ".webm", ".mov", ".avi", ".mpg", ".mpeg", ".ts", ".y4m",
 })
 _DASHBOARD_REFRESH_NS = 500_000_000
 _CPU_WINDOW_SAMPLES = 4
@@ -46,25 +49,24 @@ _STYLE_SGR = (
 )
 
 _VALUE_OPTIONS = frozenset({
-    "--mode", "--width", "--height", "--ports", "--chains",
-    "--panel-width", "--panel-height", "--fps", "--bit-depth", "--queue-depth",
+    "--demo", "-W", "--width", "-H", "--height", "-p", "--ports", "-c", "--chains",
+    "--panel-width", "--panel-height", "-f", "--fps", "--bit-depth", "--queue-depth",
     "--output-mode", "--pwm-bits", "--pwm-lsb-ns", "--frame-pause-us",
-    "--color-curve", "--gamma", "--brightness", "--dither", "-l",
+    "--color-curve", "--gamma", "-b", "--brightness", "-d", "--dither",
     "--tone-mapping", "--tone-level", "--panel-order", "--mapping",
-    "--seconds", "--frames", "--warmup", "--lines", "--speed", "--shader-aa",
-    "--file", "--video", "--video-shader", "--output", "--dump",
-    "--text", "--font", "--text-message", "-e", "--text-size", "-E",
-    "--text-y", "-k", "--text-position", "--text-direction",
-    "--text-speed", "-R", "--text-style", "-F", "--text-sine", "-W",
+    "--seconds", "-n", "--frames", "--warmup", "--lines", "-s", "--speed",
+    "--bloom", "--bloom-threshold",
+    "-i", "--file", "--video-shader", "-o", "--dump-rgba",
+    "-t", "--text", "--font", "--text-size", "--text-y", "--text-position",
+    "--text-direction", "--text-speed", "--text-style", "--text-sine",
     "--text-color", "--text-outline-color", "--text-outline-width",
     "--text-weight", "--text-tracking",
 })
 
 _OUTPUT_MODE_MAP = {
+    "plane-major": h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR,
+    "row-major": h.OutputMode.WEIGHTED_BCM,
     "equal-slot": h.OutputMode.EQUAL_SLOT,
-    "weighted-bcm": h.OutputMode.WEIGHTED_BCM,
-    "bcm": h.OutputMode.WEIGHTED_BCM,
-    "weighted-bcm-plane-major": h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR,
 }
 
 _TONE_MAPPING_MAP = {
@@ -601,7 +603,7 @@ class _Dashboard:
         mode_str = (
             "weighted-bcm (plane-major)"
             if config.output_mode == h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR
-            else "weighted-bcm" if weighted else "equal-slot"
+            else "weighted-bcm (row-major)" if weighted else "equal-slot"
         )
         curve_str = "CIE" if config.color_curve == h.ColorCurve.CIE else "gamma"
         out_str = f"{'offscreen' if config.offscreen else 'GPIO':<9s}"
@@ -659,7 +661,7 @@ class _Dashboard:
             )
             self._fields(
                 _STYLE_GOOD if stats["rt_active"] else _STYLE_MUTED,
-                "Scanner RT {}  |  mlock {}  |  OE {}  |  video-rec {}  |  trim {}  |  blank pause {} us",
+                "Scanner RT {}  |  mlock {}  |  OE {}  |  camera {}  |  trim {}  |  blank pause {} us",
                 "FIFO" if stats["rt_active"] else "default",
                 "locked" if stats["mem_locked"] else "unlocked",
                 oe_str,
@@ -718,125 +720,456 @@ class _Dashboard:
         self.enabled = False
 
 
-def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="hub75gpu", description=__doc__)
-    p.add_argument("--mode", choices=("cpu", "retained", "scene", "text", "shader", "video"),
-                   help="content source (default: inferred from options, else retained)")
-    p.add_argument("--retained", action="store_true",
-                   help="run CPU/scene/text content on native retained playback thread")
-    p.add_argument("--scene", action="store_true", help="render 3D scene workload")
-    p.add_argument("--upload", action="store_true", help="upload raw RGBA frames")
-    p.add_argument("--shadows", action="store_true", help="enable shadow mapping in 3D scene")
+_BASIC_HELP = """\
+HUB75 Python Runtime CLI - drive LED matrix panels with shaders, video, text, or CPU graphics.
 
-    p.add_argument("--width", type=int, default=64)
-    p.add_argument("--height", type=int, default=64)
-    p.add_argument("--ports", type=int, default=None,
-                   help="panel ports (inferred from height / panel-height when omitted)")
-    p.add_argument("--chains", type=int, default=None,
-                   help="panel chains (inferred from width / panel-width when omitted)")
+Usage:
+  taskset -c 0-2 python -m hub75gpu [OPTIONS]   (Pi 5 GPIO output, default)
+  python -m hub75gpu --offscreen [OPTIONS]      (render offscreen, no GPIO)
+
+Display & Topology:
+      --gpio                  Physical Pi 5 GPIO output (default; requires CPU3 scanner)
+      --offscreen             Disable GPIO output (safe for testing on any host)
+  -W, --width N               Total canvas width in pixels (default: 64)
+  -H, --height N              Total canvas height in pixels (default: 64)
+      --panel-width N         Single panel width in pixels (default: 64)
+      --panel-height N        Single panel height in pixels (default: 64)
+  -p, --ports N               Parallel HUB75 ports, 1..3 (default: height / panel-height)
+  -c, --chains N              Chained panels per port, 1..16 (default: width / panel-width)
+  -f, --fps N                 Target content frame rate (default: 60)
+  -b, --brightness N          LED brightness, 0..254; 0=off, 254=max (default: 200)
+
+Media (Shader / Video - requires GPU build):
+  -i, --file PATH             Play a GLSL shader (.glsl/.frag/.fs) or video (.mp4/.mkv/...)
+  -l, --loop                  Loop video playback continuously
+  -s, --speed N               Playback speed multiplier, 0.001..100 (default: 1.0)
+      --fxaa                  Enable native-resolution FXAA anti-aliasing on shaders
+      --bloom N               GPU bloom glow strength on shaders, 0..4 (default: 0/off)
+      --bloom-threshold N     Bloom bright-pass threshold, 0..1 (default: 0.65)
+
+Text Overlay (composited on top of background, or black if standalone):
+  -t, --text TEXT             Message to display; use '-' to read messages from stdin
+      --font DIR              SDF font directory (default: assets/roboto)
+      --text-size N           Font height in pixels, 0<N<=256 (default: 16)
+      --text-color HEX        Fill color as RRGGBB[AA] (default: FFFFFFFF)
+      --text-position X:Y     Starting X:Y position in pixels (default: 2:2)
+      --text-speed N          Scroll speed in pixels/sec; 0=static (default: 20)
+
+Run Control & Help:
+      --seconds N|forever     Stop after N seconds, or 'forever' (default: forever)
+  -v, --verbose               Show live runtime stats dashboard on stderr (500 ms)
+      --doctor                Run read-only environment & Pi 5 readiness check
+  -h, --help                  Show this quick reference
+      --help-all              Show all options (BCM tuning, hardware, full text, benchmarks)
+
+Examples:
+  # Play a shader on a 3x3 64px matrix (192x192) with live stats:
+  taskset -c 0-2 python -m hub75gpu -W 192 -H 192 -b 120 -i shaders/cartoon.glsl -v
+
+  # Loop a video with scrolling green text overlay:
+  taskset -c 0-2 python -m hub75gpu -W 192 -H 192 -i clip.mp4 -l -t "Hello HUB75!" --text-color 00FF80
+
+  # Test offscreen without hardware for 5 seconds:
+  python -m hub75gpu --offscreen -W 128 -H 64 -t "Test" --seconds 5 -v
+"""
+
+_EXTENDED_HELP = """\
+HUB75 Python Runtime CLI - Full Option Reference
+
+Usage:
+  taskset -c 0-2 python -m hub75gpu [OPTIONS]   (Pi 5 GPIO output, default)
+  python -m hub75gpu --offscreen [OPTIONS]      (render offscreen, no GPIO)
+
+================================================================================
+DISPLAY & PANEL TOPOLOGY
+================================================================================
+      --gpio                  Physical Pi 5 GPIO output (default). The scanner thread
+                              pins itself to isolated CPU3; launch the process with
+                              'taskset -c 0-2' so render/mapper threads stay off CPU3.
+      --offscreen             Render RGBA frames without opening GPIO or scanning.
+                              Works on any host; BCM/dither/hardware flags are accepted
+                              and validated but not scanned to pins.
+  -W, --width N               Total display width in pixels, 1..4096 (default: 64).
+  -H, --height N              Total display height in pixels, 1..4096 (default: 64).
+      --panel-width N         Single physical panel width in pixels (default: 64).
+      --panel-height N        Single physical panel height in pixels (default: 64).
+  -p, --ports N               Parallel HUB75 output ports, 1..3. When omitted, inferred
+                              as height / panel-height (height must be divisible).
+  -c, --chains N              Daisy-chained panels per port, 1..16. When omitted, inferred
+                              as width / panel-width (width must be divisible).
+  -f, --fps N                 Target content frame rate in frames/sec (default: 60).
+                              Independent of physical panel refresh rate (Hz).
+      --panel-order ORDER     LED subpixel channel order: rgb|rbg|grb|gbr|brg|bgr
+                              (default: rgb).
+      --mapping MODE          Panel coordinate mapping: none|flip|mirror|mirror-flip|u
+                              (default: none).
+
+================================================================================
+MEDIA PLAYBACK (GPU BUILD ONLY)
+================================================================================
+  -i, --file PATH             Play a shader or local video; type is selected by file
+                              extension (case-insensitive):
+                                Shaders: .glsl .frag .fs
+                                Videos:  .mp4 .m4v .mkv .webm .mov .avi .mpg .mpeg .ts .y4m
+  -l, --loop                  Repeat video playback at EOF (also resets overlay clock).
+  -s, --speed N               Time scale for shader/video playback, 0.001..100
+                              (default: 1.0). Requires --file. Scales text overlay
+                              animation speed proportionally; independent of --fps.
+      --preserve-aspect       Fit video with centered black bars instead of stretching
+                              to fill the display (default: stretch).
+      --video-shader PATH     Apply a Shadertoy-compatible GLSL post-process shader
+                              (.glsl/.frag/.fs) to decoded video frames on iChannel0.
+                              Requires --file with a video. Compatible with --fxaa
+                              and --bloom.
+      --fxaa                  Enable native-resolution GPU FXAA anti-aliasing on
+                              shader output (works with shader --file or --video-shader).
+      --bloom N               Enable half-resolution GPU bloom glow post-pass on
+                              shader output with strength N in 0..4 (default: 0/off).
+                              Compatible with --fxaa and --video-shader.
+      --bloom-threshold N     Bright-pass extraction threshold for --bloom in 0..1
+                              (default: 0.65). Lower values bloom more midtones.
+
+================================================================================
+COLOR, BRIGHTNESS & DITHERING
+================================================================================
+  -b, --brightness N          Overall LED drive level, 0..254 (default: 200).
+                              0 = black/off, 254 = maximum drive.
+  -d, --dither N              Fixed spatial dithering strength, integer 0..10
+                              (default: 0/off). Perturbs dark tones before LUT lookup
+                              to smooth low-brightness banding. Works in all output
+                              modes; GPIO output only.
+      --color-curve CURVE     Perceptual transfer curve (default: cie):
+                                cie    Inverse CIE L* perceptual lightness curve
+                                gamma  Power-law curve using --gamma exponent
+      --gamma N               Gamma exponent when --color-curve gamma (default: 1.0).
+      --temporal-dither       Enable temporal quantization dithering across refresh
+                              cycles (default: off). [equal-slot mode only; GPIO only]
+      --tone-mapping MODE     HDR tone mapping: none|aces|reinhard|hable|saturation|sigmoid
+                              (default: none). [equal-slot mode only]
+      --tone-level N          Tone mapping level parameter (default: 0.0).
+
+================================================================================
+HARDWARE SCANNING & WEIGHTED BCM TUNING
+================================================================================
+      --output-mode MODE      Bit-modulation & scan order (default: plane-major):
+                                plane-major  Weighted BCM; scans all row pairs per
+                                             bitplane before advancing. Best visual
+                                             uniformity and least banding (recommended).
+                                row-major    Weighted BCM; scans all bitplanes for a
+                                             row pair before advancing.
+                                equal-slot   Legacy fixed-slot BCM using --bit-depth.
+                              Weighted modes require Pi 5 RIO for physical GPIO output.
+      --pwm-bits N            PWM color bit depth for weighted BCM, 1..11 (default: 11).
+                              Lower values raise refresh rate with fewer dark steps.
+      --pwm-lsb-ns N          Base LSB pulse duration in nanoseconds for weighted BCM
+                              (default: 130). Higher values brighten/slow scans.
+      --bit-depth N           Slot count for legacy equal-slot mode, 32..64
+                              (default: 64). [equal-slot mode only]
+      --camera-mode           Split and interleave long MSB bitplanes into evenly-
+                              weighted sub-frames to eliminate rolling-shutter flicker
+                              and banding when filming panels with a camera
+                              (default: off). [weighted modes only]
+      --auto-trim-dark        At low brightness, automatically omit guaranteed-zero
+                              upper bitplanes and compensate duty cycle to raise panel
+                              refresh rate while preserving visual brightness
+                              (default: off). [weighted modes only]
+      --pio-oe                Use Pi 5 RP1 PIO DMA hardware-timed PIN_OE pulses instead
+                              of software RIO delays (default: off). Reduces pulse
+                              jitter; requires /dev/pio0 access (typically 'gpio' group).
+                              [weighted modes only]
+      --frame-pause-us N      Optional blanked (OE-high) pause after each complete
+                              weighted scan cycle, 0..50000 us (default: 0).
+                              [weighted modes only]
+      --no-rt                 Disable best-effort SCHED_FIFO real-time priority and
+                              mlockall() on the weighted GPIO scanner thread.
+                              Normally runs non-root when CAP_SYS_NICE/CAP_IPC_LOCK
+                              (or rtprio/memlock ulimits) are granted; otherwise prints
+                              a notice at startup and continues normally.
+      --queue-depth N         SPSC frame ring buffer depth (default: 4). Physical
+                              weighted GPIO requires a power-of-two depth >= 2.
+
+================================================================================
+TEXT OVERLAY
+================================================================================
+Any text option enables the text overlay. Text is composited AFTER the background
+(shader, video, 3D scene, upload, or CPU lines). With no background selected, the
+background is solid black (add --lines N or --demo lines to draw behind text).
+
+  -t, --text TEXT             Message to display (default: "NATIVE HUB75" when enabled).
+                              Pass '-' to stream messages from stdin: blank lines
+                              delimit records, embedded newlines become spaces, EOF
+                              commits the last record (max 65535 bytes; non-blocking;
+                              each new record replaces the active message).
+      --font DIR              SDF font directory containing metrics.csv + glyph PNGs
+                              (default: assets/roboto).
+      --text-size N           Line height in pixels, 0 < N <= 256 (default: 16).
+      --text-position X:Y     Initial top-left position in pixels (default: 2:2).
+      --text-y N              Override only the vertical Y position in pixels.
+      --text-direction X:Y    Scroll direction vector, components -1..1 (default: -1:0,
+                              scrolling left).
+      --text-speed N          Scroll speed in pixels/sec (default: 20; 0 = static).
+      --text-color HEX        Fill color as RRGGBB or RRGGBBAA, optional '#' prefix
+                              (default: FFFFFFFF).
+      --text-weight N         SDF stroke weight, 0 < N <= 4 (default: 1.0).
+      --text-tracking N       Extra spacing between glyphs, -256..256 px (default: 0).
+      --text-outline-color HEX
+                              Outline color as RRGGBB[AA] (default: 000000FF).
+      --text-outline-width N  Normalized outline width, 0..1; 0 disables outline
+                              (default: 0.1).
+      --text-style SPEC       Compact style tuple 'font:weight:color:outline:width'.
+                              Empty fields keep current/default values. A bare font
+                              name (no '/') resolves under assets/.
+      --text-sine F:A:S       Vertical sine-wave deformation 'freq:amplitude:speed'
+                              (default: off).
+      --text-no-wrap          Disable horizontal scroll wraparound (default: wrap on).
+
+================================================================================
+BUILT-IN DEMOS, RUN CONTROL & DIAGNOSTICS
+================================================================================
+      --demo MODE             Built-in background when --file is not set (default: lines):
+                                lines   Animated CPU line stress test (--lines N)
+                                scene   Rotating 3D cube CPU renderer (--shadows)
+                                upload  Raw CPU RGBA frame upload benchmark
+      --lines N               Number of CPU lines in 'lines' demo (default: 512).
+                              Also adds lines behind standalone text when specified.
+      --shadows               Enable shadow mapping for '--demo scene'.
+      --retained              Run CPU/scene/text drawlists on the runtime's internal
+                              retained playback thread (Display.play) instead of
+                              the CLI's manual frame loop.
+      --seconds N|forever     Wall-clock run limit in seconds (float > 0), or 'forever'
+                              / '-1' (default: forever; stop with Ctrl+C / SIGTERM).
+  -n, --frames N              Stop after N measured frames (after --warmup).
+      --warmup N              Warmup frames excluded from frame count (default: 50).
+  -o, --dump-rgba PATH        Write final framebuffer as raw RGBA8 bytes (WxHx4) on exit.
+  -v, --verbose               Live runtime dashboard on stderr (500 ms refresh; honors
+                              NO_COLOR; uses alternate screen on interactive TTYs).
+      --doctor                Run a read-only preflight check of build capabilities,
+                              CPU3 isolation, taskset affinity, /dev/gpiomem0, /dev/pio0,
+                              and RT/mlock limits, then exit without opening GPIO.
+  -h, --help                  Show basic help (most common options and examples).
+      --help-all              Show this full option reference.
+"""
+
+
+def _cpulist_has(spec: str, target: int) -> bool:
+    for part in spec.strip().split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if "-" in part:
+            lo_s, hi_s = part.split("-", 1)
+            try:
+                lo, hi = int(lo_s), int(hi_s)
+            except ValueError:
+                return False
+            if lo <= target <= hi:
+                return True
+        else:
+            try:
+                if int(part) == target:
+                    return True
+            except ValueError:
+                return False
+    return False
+
+
+def _read_cap_eff() -> int:
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("CapEff:"):
+                return int(line.split(":", 1)[1].strip(), 16)
+    except OSError:
+        pass
+    return 0
+
+
+def _run_doctor() -> None:
+    caps = h.capabilities()
+    print("HUB75 Python Runtime Doctor (read-only preflight check)\n")
+    print(f"[OK]   Runtime: ABI {caps['abi']}, backend '{caps['backend']}', build '{caps['build']}'")
+    flags = " ".join(
+        f"{name}={'yes' if caps.get(name) else 'no'}"
+        for name in ("cpu", "shader", "video", "text", "png", "jpeg", "gpio", "neon")
+    )
+    print(f"       Capabilities: {flags}")
+    if not caps.get("shader") or not caps.get("video"):
+        print("[INFO] Shader/video support is not compiled in (CPU-only build).")
+        print("       To enable: install GLES/EGL/GBM + FFmpeg dev libs, then:")
+        print("       HUB75_BACKEND=gpu pip install --force-reinstall ./python")
+
+    model = ""
+    try:
+        model = Path("/proc/device-tree/model").read_bytes().replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+    except OSError:
+        pass
+    is_pi5 = "Raspberry Pi 5" in model
+    if model:
+        tag = "[OK]  " if is_pi5 else "[INFO]"
+        print(f"{tag} Platform: {model} ({platform.machine()})")
+    else:
+        print(f"[INFO] Platform: {platform.system()} {platform.machine()} (not a Raspberry Pi 5; use --offscreen)")
+
+    isolated = ""
+    try:
+        isolated = Path("/sys/devices/system/cpu/isolated").read_text().strip()
+    except OSError:
+        pass
+    if _cpulist_has(isolated, 3):
+        print(f"[OK]   CPU3 isolation: isolated CPUs = '{isolated}'")
+    elif is_pi5:
+        print(f"[WARN] CPU3 isolation: CPU 3 is not isolated (isolated='{isolated or 'none'}').")
+        print("       Fix: sudo python3 configure-system.py --dry-run  (then without --dry-run & reboot)")
+    else:
+        print(f"[INFO] CPU3 isolation: not active (isolated='{isolated or 'none'}'; only required for Pi 5 GPIO)")
+
+    try:
+        affinity = sorted(os.sched_getaffinity(0))
+        cpulist = ",".join(str(c) for c in affinity)
+        ncpus = os.cpu_count() or 1
+        if 3 not in affinity and ncpus >= 4:
+            print(f"[OK]   Process affinity: CPUs {{{cpulist}}} (CPU 3 kept free for scanner)")
+        elif is_pi5 and 3 in affinity:
+            print(f"[WARN] Process affinity: CPUs {{{cpulist}}} includes CPU 3.")
+            print("       Fix: launch physical GPIO runs with 'taskset -c 0-2 python -m hub75gpu ...'")
+        else:
+            print(f"[INFO] Process affinity: CPUs {{{cpulist}}} (for Pi 5 GPIO, launch with 'taskset -c 0-2')")
+    except (AttributeError, OSError):
+        pass
+
+    for dev_path, role in (
+        ("/dev/gpiomem0", "Pi 5 RIO GPIO"),
+        ("/dev/pio0", "Pi 5 RP1 PIO (--pio-oe, optional)"),
+    ):
+        if not os.path.exists(dev_path):
+            tag = "[WARN]" if (dev_path == "/dev/gpiomem0" and is_pi5) else "[INFO]"
+            print(f"{tag} Device {dev_path} ({role}): not present")
+        elif os.access(dev_path, os.R_OK | os.W_OK):
+            print(f"[OK]   Device {dev_path} ({role}): readable & writable")
+        else:
+            print(f"[WARN] Device {dev_path} ({role}): permission denied.")
+            print("       Fix: sudo usermod -aG gpio $USER  (then log out and back in)")
+
+    rt_cur, _ = resource.getrlimit(resource.RLIMIT_RTPRIO)
+    ml_cur, _ = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+    cap_eff = _read_cap_eff()
+    can_rt = bool(cap_eff & (1 << 23)) or rt_cur > 0
+    can_mlock = bool(cap_eff & (1 << 14)) or ml_cur == resource.RLIM_INFINITY or ml_cur >= 64 * 1024 * 1024
+    if can_rt and can_mlock:
+        print("[OK]   Real-time scanner: SCHED_FIFO and mlockall available non-root")
+    else:
+        print(f"[INFO] Real-time scanner: SCHED_FIFO={'yes' if can_rt else 'no'} "
+              f"mlock={'yes' if can_mlock else 'no'} (best-effort; output still works).")
+        print("       Optional: grant CAP_SYS_NICE/CAP_IPC_LOCK or raise rtprio/memlock ulimits.")
+
+    print("\nNext steps:")
+    print('  Offscreen test: python -m hub75gpu --offscreen -W 128 -H 64 -t "Hello" --seconds 3 -v')
+    print("  Pi 5 GPIO run:  taskset -c 0-2 python -m hub75gpu -W 192 -H 192 -i shaders/cartoon.glsl -v")
+
+
+class _DoctorAction(argparse.Action):
+    """Run read-only environment preflight check and exit 0."""
+
+    def __init__(self, option_strings: list[str], dest: str, **kwargs: Any):
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, **kwargs)
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        _run_doctor()
+        parser.exit(0)
+
+
+class _HelpAction(argparse.Action):
+    """Print preformatted basic or extended help and exit 0."""
+
+    def __init__(self, option_strings: list[str], dest: str, *, text: str, **kwargs: Any):
+        self._text = text
+        super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, **kwargs)
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: Any, option_string: str | None = None) -> None:
+        sys.stdout.write(self._text)
+        sys.stdout.flush()
+        parser.exit(0)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="hub75gpu",
+        usage="python -m hub75gpu [OPTIONS]  (use -h for help, --help-all for all options)",
+        add_help=False,
+        allow_abbrev=False,
+    )
+    p.add_argument("-h", "--help", action=_HelpAction, text=_BASIC_HELP)
+    p.add_argument("--help-all", action=_HelpAction, text=_EXTENDED_HELP)
+    p.add_argument("--doctor", action=_DoctorAction)
+
+    p.add_argument("--demo", choices=("lines", "scene", "upload"), default=None)
+    p.add_argument("--retained", action="store_true")
+    p.add_argument("--shadows", action="store_true")
+
+    p.add_argument("-W", "--width", type=int, default=64)
+    p.add_argument("-H", "--height", type=int, default=64)
+    p.add_argument("-p", "--ports", type=int, default=None)
+    p.add_argument("-c", "--chains", type=int, default=None)
     p.add_argument("--panel-width", type=int, default=64)
     p.add_argument("--panel-height", type=int, default=64)
-    p.add_argument("--fps", type=int, default=60)
+    p.add_argument("-f", "--fps", type=int, default=60)
     p.add_argument("--bit-depth", type=int, default=64)
     p.add_argument("--queue-depth", type=int, default=4)
 
-    p.add_argument("--output-mode",
-                   choices=("equal-slot", "weighted-bcm", "bcm", "weighted-bcm-plane-major"),
-                   default="weighted-bcm-plane-major",
-                   help="output pipeline (default: weighted-bcm-plane-major; bcm aliases weighted-bcm)")
+    p.add_argument("--output-mode", choices=("plane-major", "row-major", "equal-slot"),
+                   default="plane-major")
     p.add_argument("--pwm-bits", type=int, default=11)
     p.add_argument("--pwm-lsb-ns", type=int, default=130)
-    p.add_argument("--frame-pause-us", type=int, default=0,
-                   help="optional blanked pause after each weighted cycle, 0..50000 us (default: 0)")
-    p.add_argument("--no-rt", action="store_true",
-                   help="disable best-effort SCHED_FIFO + mlockall on weighted GPIO scanner "
-                        "(runs non-root with CAP_SYS_NICE/CAP_IPC_LOCK or prints a startup notice)")
-    p.add_argument("--pio-oe", action="store_true",
-                   help="use Pi 5 RP1 PIO DMA hardware-timed PIN_OE pulses (weighted modes; "
-                        "uses /dev/pio0 via 'gpio' group; default: off)")
-    p.add_argument("--video-record", action="store_true",
-                   help="split/interleave MSB planes into evenly-weighted sub-frames for "
-                        "flicker-free camera recording (weighted modes; default: off)")
-    p.add_argument("--auto-trim-dark", action="store_true",
-                   help="duty-compensated trimming of guaranteed-zero upper bitplanes at low "
-                        "brightness to raise refresh rate (weighted modes; default: off)")
+    p.add_argument("--frame-pause-us", type=int, default=0)
+    p.add_argument("--no-rt", action="store_true")
+    p.add_argument("--pio-oe", action="store_true")
+    p.add_argument("--camera-mode", action="store_true")
+    p.add_argument("--auto-trim-dark", action="store_true")
     p.add_argument("--color-curve", choices=("cie", "gamma"), default="cie")
     p.add_argument("--gamma", type=str, default="1.0")
-    p.add_argument("--brightness", type=str, default="64",
-                   help="overall brightness, 0..254 (default: 64)")
-    p.add_argument("--dither", "-l", type=str, default="0",
-                   help="spatial dithering, integer 0..10 (default: 0/off)")
-    p.add_argument("--quant-dither", "-q", action="store_true",
-                   help="temporal quantization dithering (equal-slot only; default: off)")
+    p.add_argument("-b", "--brightness", type=str, default="200")
+    p.add_argument("-d", "--dither", type=str, default="0")
+    p.add_argument("--temporal-dither", action="store_true")
     p.add_argument("--tone-mapping", choices=tuple(_TONE_MAPPING_MAP), default="none")
     p.add_argument("--tone-level", type=str, default="0.0")
     p.add_argument("--panel-order", type=str.lower, choices=tuple(_PANEL_ORDER_MAP), default="rgb")
     p.add_argument("--mapping", type=str.lower, choices=tuple(_MAPPING_MAP), default="none")
 
-    p.add_argument("--seconds", type=str, default=None,
-                   help="duration in seconds, or 'forever' / '-1' (default: 2 unless --frames)")
-    p.add_argument("--frames", type=str, default=None, help="stop after N measured frames")
-    p.add_argument("--warmup", type=str, default="0", help="warmup frames before counting (default: 0)")
-    p.add_argument("--lines", type=str, default=None, help="number of CPU lines to draw")
+    p.add_argument("--seconds", type=str, default=None)
+    p.add_argument("-n", "--frames", type=str, default=None)
+    p.add_argument("--warmup", type=str, default="50")
+    p.add_argument("--lines", type=str, default=None)
 
-    p.add_argument("--file", type=str, default=None,
-                   help="external shader (.glsl/.frag/.fs) or local video (.mp4/.m4v/.mkv/.webm/.mov/.avi/.mpg/.mpeg/.ts)")
-    p.add_argument("--video", type=Path, metavar="FILE",
-                   help="shortcut for --mode video --file FILE; loops for --seconds")
-    p.add_argument("--video-shader", type=Path, metavar="SHADER", default=None,
-                   help="apply a GLSL post-process shader to video frames (uploaded to iChannel0)")
-    p.add_argument("--loop", action="store_true", help="repeat video playback")
-    p.add_argument("--speed", type=str, default=None,
-                   help="shader/video time scale in 0.001..100 (default: 1)")
-    p.add_argument("--shader-aa", choices=("off", "fxaa"), default=None,
-                   help="shader anti-aliasing mode: off or fxaa (default: off)")
-    p.add_argument("--preserve-aspect", action="store_true",
-                   help="fit video with black bars instead of stretching")
+    p.add_argument("-i", "--file", type=str, default=None)
+    p.add_argument("--video-shader", type=str, default=None)
+    p.add_argument("-l", "--loop", action="store_true")
+    p.add_argument("-s", "--speed", type=str, default=None)
+    p.add_argument("--fxaa", action="store_true")
+    p.add_argument("--bloom", type=str, default=None)
+    p.add_argument("--bloom-threshold", dest="bloom_threshold", type=str, default=None)
+    p.add_argument("--preserve-aspect", action="store_true")
 
-    p.add_argument("--text", "--font", dest="_text_font", action=_TextOptionAction, kind="font",
-                   metavar="DIR", help="SDF font directory (default: assets/roboto)")
-    p.add_argument("--text-message", "-e", dest="_text_message", action=_TextOptionAction,
-                   kind="message", metavar="TEXT",
-                   help="text overlay message ('-' reads blank-line-delimited records from stdin)")
-    p.add_argument("--text-size", "-E", dest="_text_size", action=_TextOptionAction,
-                   kind="size", metavar="N", help="text height in pixels, 0 < N <= 256 (default: 16)")
-    p.add_argument("--text-position", dest="_text_position", action=_TextOptionAction,
-                   kind="position", metavar="X:Y", help="text position X:Y (default: 2:2)")
-    p.add_argument("--text-y", "-k", dest="_text_y", action=_TextOptionAction,
-                   kind="y", metavar="N", help="text Y position")
-    p.add_argument("--text-direction", dest="_text_direction", action=_TextOptionAction,
-                   kind="direction", metavar="X:Y", help="scroll direction components -1..1 (default: -1:0)")
-    p.add_argument("--text-speed", "-R", dest="_text_speed", action=_TextOptionAction,
-                   kind="speed", metavar="N", help="scroll speed pixels/sec (default: 20; 0=static)")
-    p.add_argument("--text-color", dest="_text_color", action=_TextOptionAction,
-                   kind="color", metavar="RRGGBB[AA]", help="text RGBA hex color (default: FFFFFFFF)")
-    p.add_argument("--text-weight", dest="_text_weight", action=_TextOptionAction,
-                   kind="weight", metavar="N", help="text stroke weight, 0 < N <= 4 (default: 1)")
-    p.add_argument("--text-tracking", dest="_text_tracking", action=_TextOptionAction,
-                   kind="tracking", metavar="N", help="text tracking -256..256 (default: 0)")
-    p.add_argument("--text-outline-color", dest="_text_outline_color", action=_TextOptionAction,
-                   kind="outline_color", metavar="RRGGBB[AA]", help="outline RGBA hex color")
-    p.add_argument("--text-outline-width", dest="_text_outline_width", action=_TextOptionAction,
-                   kind="outline_width", metavar="N", help="outline width 0..1 (default: 0.1)")
-    p.add_argument("--text-style", "-F", dest="_text_style", action=_TextOptionAction,
-                   kind="style", metavar="SPEC",
-                   help="font:weight:color:outline_color:outline_width (empty fields keep defaults)")
-    p.add_argument("--text-sine", "-W", dest="_text_sine", action=_TextOptionAction,
-                   kind="sine", metavar="F:A:S",
-                   help="sine deformation frequency:amplitude:offset_speed (default: off)")
-    p.add_argument("--text-no-wrap", dest="_text_no_wrap", nargs=0, action=_TextOptionAction,
-                   kind="no_wrap", help="disable scrolling text wrap")
+    p.add_argument("--font", dest="_text_font", action=_TextOptionAction, kind="font")
+    p.add_argument("-t", "--text", dest="_text_message", action=_TextOptionAction, kind="message")
+    p.add_argument("--text-size", dest="_text_size", action=_TextOptionAction, kind="size")
+    p.add_argument("--text-position", dest="_text_position", action=_TextOptionAction, kind="position")
+    p.add_argument("--text-y", dest="_text_y", action=_TextOptionAction, kind="y")
+    p.add_argument("--text-direction", dest="_text_direction", action=_TextOptionAction, kind="direction")
+    p.add_argument("--text-speed", dest="_text_speed", action=_TextOptionAction, kind="speed")
+    p.add_argument("--text-color", dest="_text_color", action=_TextOptionAction, kind="color")
+    p.add_argument("--text-weight", dest="_text_weight", action=_TextOptionAction, kind="weight")
+    p.add_argument("--text-tracking", dest="_text_tracking", action=_TextOptionAction, kind="tracking")
+    p.add_argument("--text-outline-color", dest="_text_outline_color", action=_TextOptionAction, kind="outline_color")
+    p.add_argument("--text-outline-width", dest="_text_outline_width", action=_TextOptionAction, kind="outline_width")
+    p.add_argument("--text-style", dest="_text_style", action=_TextOptionAction, kind="style")
+    p.add_argument("--text-sine", dest="_text_sine", action=_TextOptionAction, kind="sine")
+    p.add_argument("--text-no-wrap", dest="_text_no_wrap", nargs=0, action=_TextOptionAction, kind="no_wrap")
 
-    p.add_argument("--output", "--dump", dest="output", type=Path,
-                   help="save final raw RGBA8 snapshot")
-    p.add_argument("-v", "--verbose", action="store_true",
-                   help="live runtime dashboard on stderr (updates every 500 ms)")
-    p.add_argument("--offscreen", dest="gpio", action="store_false", default=False,
-                   help="offscreen rendering without GPIO (default)")
-    p.add_argument("--gpio", dest="gpio", action="store_true",
-                   help="activate physical output with mandatory CPU3 scanner affinity (default: offscreen)")
-    p.add_argument("--acknowledge-wiring", action="store_true",
-                   help="required alongside --gpio to confirm panel voltage/pins/topology")
+    p.add_argument("-o", "--dump-rgba", dest="dump_rgba", type=str, default=None)
+    p.add_argument("-v", "--verbose", action="store_true")
+    p.add_argument("--gpio", dest="gpio", action="store_true", default=True)
+    p.add_argument("--offscreen", dest="gpio", action="store_false")
     return p
 
 
@@ -884,6 +1217,24 @@ def main(argv: list[str] | None = None) -> None:
     if tone_level is None:
         p.error(f"invalid value {args.tone_level!r} for --tone-level")
 
+    for opt_name, val in (
+        ("--width", args.width),
+        ("--height", args.height),
+        ("--panel-width", args.panel_width),
+        ("--panel-height", args.panel_height),
+        ("--ports", args.ports),
+        ("--chains", args.chains),
+        ("--fps", args.fps),
+        ("--bit-depth", args.bit_depth),
+        ("--pwm-bits", args.pwm_bits),
+        ("--queue-depth", args.queue_depth),
+    ):
+        if val is not None and not 0 <= val <= 1_000_000:
+            p.error(f"invalid value {val!r} for {opt_name}")
+
+    if not 0 <= args.pwm_lsb_ns <= 0xFFFFFFFF:
+        p.error(f"invalid value {args.pwm_lsb_ns!r} for --pwm-lsb-ns")
+
     if not 0 <= args.frame_pause_us <= 50000:
         p.error(f"--frame-pause-us must be in 0..50000 (got {args.frame_pause_us!r})")
 
@@ -894,6 +1245,22 @@ def main(argv: list[str] | None = None) -> None:
         if parsed_speed is None or not 0.001 <= parsed_speed <= 100.0:
             p.error(f"--speed must be finite and in 0.001..100 (got {args.speed!r})")
         speed = parsed_speed
+
+    bloom_set = args.bloom is not None
+    shader_bloom = 0.0
+    if bloom_set:
+        parsed_bloom = _parse_finite_float(args.bloom)
+        if parsed_bloom is None or not 0.0 <= parsed_bloom <= 4.0:
+            p.error(f"--bloom must be finite and in 0..4 (got {args.bloom!r})")
+        shader_bloom = parsed_bloom
+
+    bloom_threshold_set = args.bloom_threshold is not None
+    bloom_threshold = 0.65
+    if bloom_threshold_set:
+        parsed_threshold = _parse_finite_float(args.bloom_threshold)
+        if parsed_threshold is None or not 0.0 <= parsed_threshold <= 1.0:
+            p.error(f"--bloom-threshold must be finite and in 0..1 (got {args.bloom_threshold!r})")
+        bloom_threshold = parsed_threshold
 
     frames: int | None = None
     if args.frames is not None:
@@ -915,9 +1282,7 @@ def main(argv: list[str] | None = None) -> None:
 
     seconds_set = args.seconds is not None
     seconds: float | None
-    if not seconds_set:
-        seconds = None if frames is not None else 2.0
-    elif args.seconds in ("forever", "-1"):
+    if not seconds_set or args.seconds in ("forever", "-1"):
         seconds = None
     else:
         parsed_seconds = _parse_finite_float(args.seconds)
@@ -928,84 +1293,68 @@ def main(argv: list[str] | None = None) -> None:
     output_mode = _OUTPUT_MODE_MAP[args.output_mode]
     is_weighted = output_mode in (h.OutputMode.WEIGHTED_BCM, h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR)
 
-    if is_weighted and args.quant_dither:
-        p.error("temporal dithering requires --output-mode equal-slot; "
-                "weighted-bcm supports spatial dithering only")
+    if is_weighted and args.temporal_dither:
+        p.error("--temporal-dither requires --output-mode equal-slot; "
+                "weighted modes support spatial dithering (-d/--dither) only")
     if not is_weighted and args.pio_oe:
-        p.error("--pio-oe requires a weighted output mode (weighted-bcm or weighted-bcm-plane-major)")
-    if not is_weighted and args.video_record:
-        p.error("--video-record requires a weighted output mode (weighted-bcm or weighted-bcm-plane-major)")
+        p.error("--pio-oe requires a weighted output mode (plane-major or row-major)")
+    if not is_weighted and args.camera_mode:
+        p.error("--camera-mode requires a weighted output mode (plane-major or row-major)")
     if not is_weighted and args.auto_trim_dark:
-        p.error("--auto-trim-dark requires a weighted output mode (weighted-bcm or weighted-bcm-plane-major)")
+        p.error("--auto-trim-dark requires a weighted output mode (plane-major or row-major)")
 
-    # Resolve media/mode options.
+    # Resolve media/demo options.
     file_path: Path | None = None
-    explicit_video_flag = args.video is not None
-    explicit_mode = args.mode
+    explicit_demo: str | None = args.demo
 
-    if explicit_video_flag:
-        if explicit_mode not in (None, "video"):
-            p.error("--video cannot be combined with a different --mode")
-        if args.file is not None and Path(args.file) != args.video:
-            p.error("--video and --file must name the same file when both are supplied")
-        if args.upload or args.scene or args.retained:
-            p.error("--video cannot be combined with --upload, --scene, or --retained")
-        resolved_mode = "video"
-        file_path = args.video
-    elif explicit_mode in ("shader", "video"):
-        if args.file is None:
-            p.error("--mode shader/video requires --file (or use --video FILE)")
-        if args.upload:
-            p.error("--upload cannot be combined with --retained or --file")
-        resolved_mode = explicit_mode
-        file_path = Path(args.file)
-    elif args.file is not None:
-        if explicit_mode is not None:
-            p.error(f"--file cannot be combined with --mode {explicit_mode}")
-        if args.upload:
-            p.error("--upload cannot be combined with --retained or --file")
+    if args.file is not None:
+        if explicit_demo is not None:
+            p.error("--demo cannot be combined with --file")
         file_kind = _classify_file(args.file)
         if file_kind is None:
             p.error(f"unsupported file type for --file {args.file!r}; expected shader "
                     "(.glsl, .frag, .fs) or video "
-                    "(.mp4, .m4v, .mkv, .webm, .mov, .avi, .mpg, .mpeg, .ts)")
+                    "(.mp4, .m4v, .mkv, .webm, .mov, .avi, .mpg, .mpeg, .ts, .y4m)")
         resolved_mode = file_kind
         file_path = Path(args.file)
+    elif explicit_demo is not None:
+        if explicit_demo == "upload" and args.retained:
+            p.error("--demo upload cannot be combined with --retained")
+        resolved_mode = explicit_demo
+    elif text_opts.enabled:
+        resolved_mode = "text"
     else:
-        if args.upload and (args.retained or explicit_mode == "retained"):
-            p.error("--upload cannot be combined with --retained or --file")
-        if explicit_mode == "text":
-            text_opts.enabled = True
-            resolved_mode = "text"
-        elif explicit_mode is not None:
-            resolved_mode = explicit_mode
-        elif args.scene:
-            resolved_mode = "scene"
-        elif args.upload:
-            resolved_mode = "upload"
-        elif text_opts.enabled:
-            resolved_mode = "text"
-        else:
-            resolved_mode = "retained"
+        resolved_mode = "lines"
+
+    if args.shadows and resolved_mode != "scene":
+        p.error("--shadows requires --demo scene")
 
     is_media = resolved_mode in ("shader", "video")
-    shader_aa_set = args.shader_aa is not None
-    shader_fxaa = args.shader_aa == "fxaa"
-    video_shader: Path | None = args.video_shader
-
-    if video_shader is not None:
+    shader_fxaa = bool(args.fxaa)
+    video_shader: Path | None = None
+    if args.video_shader is not None:
+        if not args.video_shader:
+            p.error("missing value for --video-shader")
         if resolved_mode != "video":
-            p.error("--video-shader requires video playback (--video or --file VIDEO)")
-        if _classify_file(str(video_shader)) != "shader":
-            p.error(f"--video-shader requires a GLSL shader (.glsl, .frag, .fs), got {str(video_shader)!r}")
+            p.error("--video-shader requires --file with a video")
+        if _classify_file(args.video_shader) != "shader":
+            p.error(f"--video-shader requires a GLSL shader (.glsl, .frag, .fs), got {args.video_shader!r}")
+        video_shader = Path(args.video_shader)
+
+    dump_rgba: Path | None = None
+    if args.dump_rgba is not None:
+        if not args.dump_rgba:
+            p.error("missing value for --dump-rgba")
+        dump_rgba = Path(args.dump_rgba)
 
     if speed_set and not is_media:
         p.error("--speed requires --file")
-    if shader_aa_set and resolved_mode != "shader" and video_shader is None:
-        p.error("--shader-aa requires --file with a GLSL shader (or --video-shader)")
-
-    if args.gpio and not args.acknowledge_wiring:
-        p.error("--gpio requires --acknowledge-wiring; check panel voltage/pins/topology first")
+    if shader_fxaa and resolved_mode != "shader" and video_shader is None:
+        p.error("--fxaa requires --file with a GLSL shader (or --video-shader)")
+    if bloom_set and resolved_mode != "shader" and video_shader is None:
+        p.error("--bloom requires --file with a GLSL shader (or --video-shader)")
+    if bloom_threshold_set and shader_bloom <= 0.0:
+        p.error("--bloom-threshold requires --bloom > 0")
 
     # Infer chains/ports when omitted, rejecting non-divisible dimensions.
     chains = args.chains
@@ -1054,7 +1403,7 @@ def main(argv: list[str] | None = None) -> None:
         dither=float(dither),
         tone_level=tone_level,
         offscreen=not args.gpio,
-        quant_dither=args.quant_dither,
+        quant_dither=args.temporal_dither,
         video_preserve_aspect=args.preserve_aspect,
         output_mode=output_mode,
         pwm_bits=args.pwm_bits,
@@ -1063,29 +1412,19 @@ def main(argv: list[str] | None = None) -> None:
         frame_pause_us=args.frame_pause_us,
         rt_sched=not args.no_rt,
         pio_oe=args.pio_oe,
-        video_record=args.video_record,
+        video_record=args.camera_mode,
         auto_trim_dark=args.auto_trim_dark,
     )
 
-    # Decide retained vs manual execution path.
+    # Decide retained vs manual execution path (matches example_runtime: media || retained).
     if is_media:
         use_retained = True
     elif resolved_mode == "upload":
         use_retained = False
-    elif explicit_mode == "cpu":
-        use_retained = False
-    elif explicit_mode in ("retained", "scene", "text"):
-        use_retained = True
-    elif args.retained:
-        use_retained = True
-    elif resolved_mode in ("scene", "text") or lines_set:
-        use_retained = False
     else:
-        use_retained = True
+        use_retained = bool(args.retained)
 
-    # Backward compatibility: --video and --mode video loop by default;
-    # C-style --file video loops only when --loop is specified.
-    video_loop = args.loop or explicit_video_flag or explicit_mode == "video"
+    video_loop = bool(args.loop)
 
     # Prepare content resources.
     batch: h.DrawList | None = None
@@ -1115,20 +1454,13 @@ def main(argv: list[str] | None = None) -> None:
             pixels = bytes(buf)
         elif not is_media:
             batch = h.DrawList().clear()
-            if lines_set:
+            if not text_opts.enabled or lines_set or explicit_demo == "lines":
                 for i in range(lines):
                     batch.line(
                         i % args.width, (i * 3) % args.height,
                         (i * 7) % args.width, (i * 11) % args.height,
                         ((i * 17) & 0xFF, (i * 31) & 0xFF, (i * 47) & 0xFF),
                     )
-            elif not text_opts.enabled or explicit_mode in ("cpu", "retained"):
-                batch.gradient(((0, 0), (1, 0), (1, 1), (0, 1)), (0, 0, 60), (80, 0, 0))
-                batch.lines(
-                    ((0, 0, args.width - 1, args.height - 1),
-                     (0, args.height - 1, args.width - 1, 0)),
-                    (255, 100, 20), antialias=True,
-                )
 
         if text_opts.enabled:
             font_res, text_res, overlay = _make_text_overlay(text_opts)
@@ -1143,7 +1475,7 @@ def main(argv: list[str] | None = None) -> None:
         str(file_path) if is_media and file_path is not None else
         "CPU scene" if resolved_mode == "scene" else
         "RGBA upload" if resolved_mode == "upload" else
-        text_opts.font if (text_opts.enabled and not lines_set and explicit_mode not in ("cpu", "retained"))
+        text_opts.font if (text_opts.enabled and not lines_set and explicit_demo is None)
         else "CPU drawlist"
     )
 
@@ -1169,6 +1501,10 @@ def main(argv: list[str] | None = None) -> None:
                             shader_kwargs["time_scale"] = speed
                         if shader_fxaa:
                             shader_kwargs["fxaa"] = True
+                        if shader_bloom > 0.0:
+                            shader_kwargs["bloom"] = shader_bloom
+                        if bloom_threshold_set:
+                            shader_kwargs["bloom_threshold"] = bloom_threshold
                         if overlay is not None:
                             shader_kwargs["overlay"] = overlay
                         playback = display.play_shader(file_path, **shader_kwargs)
@@ -1183,6 +1519,10 @@ def main(argv: list[str] | None = None) -> None:
                             video_kwargs["shader"] = video_shader
                             if shader_fxaa:
                                 video_kwargs["fxaa"] = True
+                            if shader_bloom > 0.0:
+                                video_kwargs["bloom"] = shader_bloom
+                            if bloom_threshold_set:
+                                video_kwargs["bloom_threshold"] = bloom_threshold
                         playback = display.play_video(file_path, **video_kwargs)
                     else:
                         assert batch is not None
@@ -1251,8 +1591,8 @@ def main(argv: list[str] | None = None) -> None:
                 dashboard.update(display, config, source, speed, force=True)
             finally:
                 dashboard.end()
-            if args.output is not None:
-                args.output.write_bytes(display.snapshot())
+            if dump_rgba is not None:
+                dump_rgba.write_bytes(display.snapshot())
             print(display.stats())
     except KeyboardInterrupt:
         dashboard.end()

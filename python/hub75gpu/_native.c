@@ -1557,10 +1557,10 @@ static PyObject *runtime_play_file(Runtime *r, PyObject *args) {
 }
 static PyObject *runtime_play_shader(Runtime *r, PyObject *args) {
     const char *path;
-    float scale;
+    float scale, bloom = 0.f, bloom_threshold = 0.65f;
     int fxaa;
     PyObject *obj;
-    if (!PyArg_ParseTuple(args, "sfpO", &path, &scale, &fxaa, &obj))
+    if (!PyArg_ParseTuple(args, "sfpO|ff", &path, &scale, &fxaa, &obj, &bloom, &bloom_threshold))
         return NULL;
     h75_resource *overlay = NULL;
     if (obj != Py_None) {
@@ -1572,7 +1572,8 @@ static PyObject *runtime_play_shader(Runtime *r, PyObject *args) {
     h75_error e = {0};
     h75_status s;
     Py_BEGIN_ALLOW_THREADS
-        s = h75_runtime_play_shader(r->ptr, path, scale, fxaa, overlay, &e);
+        s = h75_runtime_play_shader_ex(r->ptr, path, scale, fxaa, bloom, bloom_threshold, overlay,
+                                       &e);
         h75_resource_release(overlay);
     Py_END_ALLOW_THREADS
     if (s)
@@ -1582,9 +1583,10 @@ static PyObject *runtime_play_shader(Runtime *r, PyObject *args) {
 static PyObject *runtime_play_video_shader(Runtime *r, PyObject *args) {
     const char *video_path, *shader_path;
     int loop, fxaa;
-    float scale;
+    float scale, bloom = 0.f, bloom_threshold = 0.65f;
     PyObject *obj;
-    if (!PyArg_ParseTuple(args, "sspfpO", &video_path, &shader_path, &loop, &scale, &fxaa, &obj))
+    if (!PyArg_ParseTuple(args, "sspfpO|ff", &video_path, &shader_path, &loop, &scale, &fxaa, &obj,
+                          &bloom, &bloom_threshold))
         return NULL;
     h75_resource *overlay = NULL;
     if (obj != Py_None) {
@@ -1596,8 +1598,8 @@ static PyObject *runtime_play_video_shader(Runtime *r, PyObject *args) {
     h75_error e = {0};
     h75_status s;
     Py_BEGIN_ALLOW_THREADS
-        s = h75_runtime_play_video_shader(r->ptr, video_path, shader_path, loop, scale, fxaa,
-                                          overlay, &e);
+        s = h75_runtime_play_video_shader_ex(r->ptr, video_path, shader_path, loop, scale, fxaa,
+                                             bloom, bloom_threshold, overlay, &e);
         h75_resource_release(overlay);
     Py_END_ALLOW_THREADS
     if (s)
