@@ -100,6 +100,10 @@ class DemoArguments(unittest.TestCase):
              mock.patch.object(h, "Display") as display, \
              mock.patch.object(demo.time, "sleep"), \
              contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            display.return_value.__enter__.return_value.stats.return_value = {
+                "playing": False,
+                "consumed": 0,
+            }
             code = 0
             try:
                 demo.main()
@@ -107,31 +111,49 @@ class DemoArguments(unittest.TestCase):
                 code = exc.code
         return code, display, stdout.getvalue(), stderr.getvalue()
 
-    def test_default_output_mode_is_weighted_bcm_plane_major_and_bcm_alias(self):
-        code, display, _, error = self.invoke([])
+    def test_defaults_match_c_runtime_cli(self):
+        # GPIO is the default (offscreen=False), brightness=200, plane-major,
+        # chains/ports inferred, and --offscreen explicitly disables GPIO.
+        code, display, _, error = self.invoke(["--frames", "1", "--warmup", "0"])
         self.assertEqual(code, 0, error)
         config = display.call_args.args[0]
-        self.assertTrue(config.offscreen)
+        self.assertFalse(config.offscreen)
+        self.assertEqual(config.brightness, 200)
         self.assertEqual(config.output_mode, h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR)
         self.assertEqual((config.chains, config.ports), (1, 1))
 
-        code, display, _, error = self.invoke(["--output-mode", "bcm"])
+        code, display, _, error = self.invoke([
+            "--offscreen", "--output-mode", "row-major", "--frames", "1", "--warmup", "0",
+        ])
         self.assertEqual(code, 0, error)
-        self.assertEqual(display.call_args.args[0].output_mode, h.OutputMode.WEIGHTED_BCM)
+        config = display.call_args.args[0]
+        self.assertTrue(config.offscreen)
+        self.assertEqual(config.output_mode, h.OutputMode.WEIGHTED_BCM)
 
-    def test_video_shortcut_and_output_settings(self):
+        # Last of --offscreen / --gpio wins.
+        code, display, _, error = self.invoke([
+            "--offscreen", "--gpio", "--frames", "1", "--warmup", "0",
+        ])
+        self.assertEqual(code, 0, error)
+        self.assertFalse(display.call_args.args[0].offscreen)
+
+        # Default --warmup is 50 (so --frames 1 submits 51 frames).
+        code, display, _, error = self.invoke(["--offscreen", "--frames", "1"])
+        self.assertEqual(code, 0, error)
+        self.assertEqual(display.return_value.__enter__.return_value.frame.call_count, 51)
+
+    def test_video_file_and_output_settings(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "clip.y4m"
             video_fixture(path)
             for output_mode, expected_mode in (
-                ("weighted-bcm", h.OutputMode.WEIGHTED_BCM),
-                ("bcm", h.OutputMode.WEIGHTED_BCM),
-                ("weighted-bcm-plane-major", h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR),
+                ("plane-major", h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR),
+                ("row-major", h.OutputMode.WEIGHTED_BCM),
                 ("equal-slot", h.OutputMode.EQUAL_SLOT),
             ):
                 with self.subTest(output_mode=output_mode):
                     code, display, _, error = self.invoke([
-                        "--video", str(path), "--seconds", "5", "--brightness", "127",
+                        "--offscreen", "-i", str(path), "-l", "--seconds", "5", "-b", "127",
                         "--preserve-aspect", "--output-mode", output_mode,
                         "--pwm-bits", "11", "--pwm-lsb-ns", "130", "--color-curve", "cie",
                     ])
@@ -147,18 +169,19 @@ class DemoArguments(unittest.TestCase):
                     instance.play_video.return_value.ready.assert_called_once_with(10)
                     instance.play_video.return_value.stop.assert_called_once_with(5)
 
-    def test_existing_mode_file_syntax(self):
+    def test_default_video_does_not_loop_without_flag(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "clip.y4m"
             video_fixture(path)
-            code, display, _, error = self.invoke(["--mode", "video", "--file", str(path)])
+            code, display, _, error = self.invoke(["--file", str(path)])
             self.assertEqual(code, 0, error)
             config = display.call_args.args[0]
-            self.assertEqual(config.brightness, 64)
+            self.assertEqual(config.brightness, 200)
+            self.assertFalse(config.offscreen)
             self.assertFalse(hasattr(config, "gpio_cpu"))
             self.assertFalse(config.video_preserve_aspect)
             self.assertEqual(config.output_mode, h.OutputMode.WEIGHTED_BCM_PLANE_MAJOR)
-            display.return_value.__enter__.return_value.play_video.assert_called_once_with(path, loop=True)
+            display.return_value.__enter__.return_value.play_video.assert_called_once_with(path, loop=False)
 
     def test_file_extension_dispatch_shader_and_video(self):
         with tempfile.TemporaryDirectory() as td:
@@ -167,18 +190,28 @@ class DemoArguments(unittest.TestCase):
                 shader.write_text("void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }\n")
                 with self.subTest(shader_ext=ext):
                     code, display, _, error = self.invoke([
-                        "--file", str(shader), "--shader-aa", "fxaa", "--speed", "0.5",
+                        "-i", str(shader), "--fxaa", "-s", "0.5",
                     ])
                     self.assertEqual(code, 0, error)
                     instance = display.return_value.__enter__.return_value
                     instance.play_shader.assert_called_once_with(
                         shader, time_scale=0.5, fxaa=True,
                     )
-            for ext in ("mp4", "M4V", "mkv", "WebM", "MOV", "avi", "mpg", "mpeg", "TS"):
+            shader = Path(td) / "glow.glsl"
+            shader.write_text("void mainImage(out vec4 c, in vec2 p) { c = vec4(1.0); }\n")
+            code, display, _, error = self.invoke([
+                "-i", str(shader), "--bloom", "0.8", "--bloom-threshold", "0.5", "--fxaa",
+            ])
+            self.assertEqual(code, 0, error)
+            instance = display.return_value.__enter__.return_value
+            instance.play_shader.assert_called_once_with(
+                shader, fxaa=True, bloom=0.8, bloom_threshold=0.5,
+            )
+            for ext in ("mp4", "M4V", "mkv", "WebM", "MOV", "avi", "mpg", "mpeg", "TS", "y4m"):
                 clip = Path(td) / f"clip.{ext}"
                 video_fixture(clip)
                 with self.subTest(video_ext=ext):
-                    code, display, _, error = self.invoke(["--file", str(clip), "--loop", "--speed", "2"])
+                    code, display, _, error = self.invoke(["-i", str(clip), "-l", "-s", "2"])
                     self.assertEqual(code, 0, error)
                     instance = display.return_value.__enter__.return_value
                     instance.play_video.assert_called_once_with(clip, loop=True, time_scale=2.0)
@@ -191,11 +224,21 @@ class DemoArguments(unittest.TestCase):
             shader.write_text("void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel0, p / iResolution.xy); }\n")
 
             code, display, _, error = self.invoke([
-                "--video", str(clip), "--video-shader", str(shader), "--shader-aa", "fxaa",
+                "-i", str(clip), "-l", "--video-shader", str(shader), "--fxaa",
             ])
             self.assertEqual(code, 0, error)
             instance = display.return_value.__enter__.return_value
             instance.play_video.assert_called_once_with(clip, loop=True, shader=shader, fxaa=True)
+
+            code, display, _, error = self.invoke([
+                "-i", str(clip), "--video-shader", str(shader),
+                "--bloom", "1.2", "--bloom-threshold", "0.4",
+            ])
+            self.assertEqual(code, 0, error)
+            instance = display.return_value.__enter__.return_value
+            instance.play_video.assert_called_once_with(
+                clip, loop=False, shader=shader, bloom=1.2, bloom_threshold=0.4,
+            )
 
             code, display, _, error = self.invoke([
                 "--file", str(clip), "--video-shader", str(shader),
@@ -208,9 +251,9 @@ class DemoArguments(unittest.TestCase):
             for bad_args, shader_cap in (
                 (["--video-shader", str(shader)], True),
                 (["--file", str(shader), "--video-shader", str(shader)], True),
-                (["--video", str(clip), "--video-shader", str(clip)], True),
-                (["--video", str(clip), "--video-shader", str(Path(td) / "missing.glsl")], True),
-                (["--video", str(clip), "--video-shader", str(shader)], False),
+                (["--file", str(clip), "--video-shader", str(clip)], True),
+                (["--file", str(clip), "--video-shader", str(Path(td) / "missing.glsl")], True),
+                (["--file", str(clip), "--video-shader", str(shader)], False),
             ):
                 with self.subTest(bad_args=bad_args, shader_cap=shader_cap):
                     code, display, _, error = self.invoke(bad_args, shader=shader_cap)
@@ -219,12 +262,13 @@ class DemoArguments(unittest.TestCase):
 
     def test_topology_inference_and_pipeline_options(self):
         code, display, _, error = self.invoke([
-            "--width", "192", "--height", "128",
+            "--offscreen", "--frames", "1", "--warmup", "0",
+            "-W", "192", "-H", "128",
             "--panel-width", "64", "--panel-height", "64",
             "--bit-depth", "48", "--queue-depth", "8",
-            "--dither", "3", "--tone-mapping", "aces", "--tone-level", "1.5",
+            "-d", "3", "--tone-mapping", "aces", "--tone-level", "1.5",
             "--panel-order", "BGR", "--mapping", "mirror-flip",
-            "--frame-pause-us", "120", "--video-record", "--auto-trim-dark", "--pio-oe",
+            "--frame-pause-us", "120", "--camera-mode", "--auto-trim-dark", "--pio-oe",
         ])
         self.assertEqual(code, 0, error)
         config = display.call_args.args[0]
@@ -243,19 +287,21 @@ class DemoArguments(unittest.TestCase):
 
         # Panel size order independent
         code, display, _, error = self.invoke([
+            "--offscreen", "--frames", "1", "--warmup", "0",
             "--width", "96", "--panel-width", "32", "--height", "32", "--panel-height", "32",
         ])
         self.assertEqual(code, 0, error)
         self.assertEqual((display.call_args.args[0].chains, display.call_args.args[0].ports), (3, 1))
 
         # Explicit chains/ports skips divisibility check
-        code, display, _, error = self.invoke(["--width", "65", "--chains", "1"])
+        code, display, _, error = self.invoke(["--offscreen", "--frames", "1", "--warmup", "0", "-W", "65", "-c", "1"])
         self.assertEqual(code, 0, error)
         self.assertEqual(display.call_args.args[0].chains, 1)
 
-        # Quant dither + spatial dither allowed on equal-slot
+        # Temporal dither + spatial dither allowed on equal-slot
         code, display, _, error = self.invoke([
-            "-q", "-l", "2", "--output-mode", "equal-slot",
+            "--offscreen", "--frames", "1", "--warmup", "0",
+            "--temporal-dither", "-d", "2", "--output-mode", "equal-slot",
         ])
         self.assertEqual(code, 0, error)
         cfg = display.call_args.args[0]
@@ -265,15 +311,15 @@ class DemoArguments(unittest.TestCase):
     def test_gpio_topology_and_output_settings(self):
         # Display is mocked: native policy is not implemented in Python.
         code, display, _, error = self.invoke([
-            "--gpio", "--acknowledge-wiring",
-            "--output-mode", "weighted-bcm", "--width", "192", "--height", "192",
-            "--chains", "3", "--ports", "3",
+            "--gpio", "--frames", "1", "--warmup", "0",
+            "--output-mode", "row-major", "-W", "192", "-H", "192",
+            "-c", "3", "-p", "3",
         ])
         self.assertEqual(code, 0, error)
         config = display.call_args.args[0]
         self.assertFalse(hasattr(config, "gpio_cpu"))
         self.assertFalse(config.offscreen)
-        self.assertEqual(config.brightness, 64)
+        self.assertEqual(config.brightness, 200)
         self.assertEqual(config.output_mode, h.OutputMode.WEIGHTED_BCM)
         self.assertEqual((config.width, config.height, config.chains, config.ports),
                          (192, 192, 3, 3))
@@ -290,7 +336,7 @@ class DemoArguments(unittest.TestCase):
             path = Path(td) / "clip.y4m"
             video_fixture(path)
             code, display, _, error = self.invoke([
-                "--video", str(path), "--gpio", "--acknowledge-wiring",
+                "--file", str(path), "--gpio",
             ], video=False)
             self.assertEqual(code, 2)
             self.assertIn("video support is not compiled", error)
@@ -299,39 +345,62 @@ class DemoArguments(unittest.TestCase):
 
     def test_invalid_arguments_never_construct_display(self):
         cases = [
-            (["--video", "/nonexistent/hub75-clip.mp4"], "existing local file"),
-            (["--mode", "video"], "requires --file"),
-            (["--video", "a.mp4", "--mode", "cpu"], "different --mode"),
-            (["--video", "a.mp4", "--file", "b.mp4"], "same file"),
-            (["--video", "a.mp4", "--gpio"], "--acknowledge-wiring"),
+            (["--file", "/nonexistent/hub75-clip.mp4"], "existing local file"),
+            (["--file", "a.mp4", "--demo", "scene"], "--demo cannot be combined with --file"),
+            (["--width", "-1"], "--width"),
+            (["--dump-rgba", ""], "--dump-rgba"),
             (["--brightness", "-1"], "--brightness"),
             (["--brightness", "255"], "--brightness"),
             (["--brightness", "bad"], "--brightness"),
             (["--gpio-cpu", "-2"], "--gpio-cpu"),
             (["--gpio-cpu", "invalid"], "--gpio-cpu"),
+            # Removed legacy flags rejected
+            (["--video", "a.mp4"], "unrecognized"),
+            (["--mode", "video"], "unrecognized"),
+            (["--video-record"], "unrecognized"),
+            (["--quant-dither"], "unrecognized"),
+            (["-q"], "unrecognized"),
+            (["--shader-aa", "fxaa"], "unrecognized"),
+            (["--text-message", "Hi"], "unrecognized"),
+            (["-e", "Hi"], "unrecognized"),
+            (["--scene"], "unrecognized"),
+            (["--upload"], "unrecognized"),
+            (["--dump", "out.rgba"], "unrecognized"),
+            (["--output-mode", "bcm"], "invalid choice"),
+            (["--output-mode", "weighted-bcm"], "invalid choice"),
             # Topology divisibility
             (["--width", "65"], "multiples of panel size"),
             (["--height", "50"], "multiples of panel size"),
             # Dither & weighted-only option validation
-            (["--quant-dither"], "requires --output-mode equal-slot"),
-            (["-q", "--output-mode", "bcm"], "requires --output-mode equal-slot"),
+            (["--temporal-dither"], "requires --output-mode equal-slot"),
+            (["--temporal-dither", "--output-mode", "row-major"], "requires --output-mode equal-slot"),
             (["--output-mode", "equal-slot", "--pio-oe"], "--pio-oe requires a weighted"),
-            (["--output-mode", "equal-slot", "--video-record"], "--video-record requires a weighted"),
+            (["--output-mode", "equal-slot", "--camera-mode"], "--camera-mode requires a weighted"),
             (["--output-mode", "equal-slot", "--auto-trim-dark"], "--auto-trim-dark requires a weighted"),
             (["--dither", "-1"], "--dither"),
             (["--dither", "11"], "--dither"),
-            (["-l", "0.5"], "--dither"),
+            (["-d", "0.5"], "--dither"),
             (["--dither", "nan"], "--dither"),
             (["--frame-pause-us", "50001"], "--frame-pause-us"),
-            # Media / shader-aa / speed / upload conflicts
+            # Media / fxaa / speed / demo conflicts
             (["--file", ""], "unsupported file type"),
             (["--file", "clip.txt"], "unsupported file type"),
             (["--file", "clip.png"], "unsupported file type"),
             (["--file", "directory.glsl/clip"], "unsupported file type"),
             (["--file", "directory.mp4/"], "unsupported file type"),
-            (["--shader-aa", "fxaa"], "--shader-aa"),
-            (["--shader-aa", "msaa"], "--shader-aa"),
-            (["--file", "unused.mp4", "--shader-aa", "fxaa"], "--shader-aa"),
+            (["--fxaa"], "--fxaa"),
+            (["--file", "unused.mp4", "--fxaa"], "--fxaa"),
+            (["--bloom", "0.5"], "--bloom"),
+            (["--file", "unused.mp4", "--bloom", "0.5"], "--bloom"),
+            (["--file", "unused.glsl", "--bloom", "-0.1"], "--bloom"),
+            (["--file", "unused.glsl", "--bloom", "4.1"], "--bloom"),
+            (["--file", "unused.glsl", "--bloom", "nan"], "--bloom"),
+            (["--file", "unused.glsl", "--bloom", "inf"], "--bloom"),
+            (["--file", "unused.glsl", "--bloom-threshold", "0.5"], "--bloom-threshold"),
+            (["--file", "unused.glsl", "--bloom", "0", "--bloom-threshold", "0.5"], "--bloom-threshold"),
+            (["--file", "unused.glsl", "--bloom", "0.5", "--bloom-threshold", "-0.1"], "--bloom-threshold"),
+            (["--file", "unused.glsl", "--bloom", "0.5", "--bloom-threshold", "1.1"], "--bloom-threshold"),
+            (["--file", "unused.glsl", "--bloom", "0.5", "--bloom-threshold", "nan"], "--bloom-threshold"),
             (["--speed", "0.5"], "--speed requires --file"),
             (["--speed", "0", "--file", "unused.glsl"], "--speed"),
             (["--speed", "-1", "--file", "unused.glsl"], "--speed"),
@@ -339,8 +408,9 @@ class DemoArguments(unittest.TestCase):
             (["--speed", "100.1", "--file", "unused.glsl"], "--speed"),
             (["--speed", "nan", "--file", "unused.glsl"], "--speed"),
             (["--speed", "inf", "--file", "unused.glsl"], "--speed"),
-            (["--upload", "--retained"], "--upload cannot be combined"),
-            (["--upload", "--file", "unused.glsl"], "--upload cannot be combined"),
+            (["--demo", "upload", "--retained"], "--demo upload cannot be combined"),
+            (["--demo", "upload", "--file", "unused.glsl"], "--demo cannot be combined"),
+            (["--shadows"], "--shadows requires --demo scene"),
             # Seconds / frames
             (["--seconds", "0"], "--seconds"),
             (["--seconds", "-2"], "--seconds"),
@@ -383,18 +453,50 @@ class DemoArguments(unittest.TestCase):
                 self.assertIn(message, error)
                 display.assert_not_called()
 
-    def test_help_describes_controls(self):
-        code, display, output, _ = self.invoke(["--help"])
+    def test_two_tier_help_describes_controls(self):
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                code, display, output, _ = self.invoke([flag])
+                self.assertEqual(code, 0)
+                for option in (
+                    "-W, --width", "-H, --height", "-f, --fps", "-b, --brightness",
+                    "-i, --file", "-l, --loop", "-s, --speed", "--fxaa", "--bloom",
+                    "--bloom-threshold",
+                    "-t, --text", "--font", "--offscreen", "--gpio",
+                    "-v, --verbose", "--help-all", "CPU3", "Examples:",
+                ):
+                    self.assertIn(option, output)
+                for advanced in (
+                    "--pwm-lsb-ns", "--frame-pause-us", "--pio-oe", "--camera-mode",
+                    "--auto-trim-dark", "--temporal-dither", "--tone-mapping", "--text-sine",
+                ):
+                    self.assertNotIn(advanced, output)
+                self.assertNotIn("--gpio-cpu", output)
+                display.assert_not_called()
+
+        code, display, full, _ = self.invoke(["--help-all"])
         self.assertEqual(code, 0)
         for option in (
-            "--video", "--file", "--shader-aa", "--speed", "--loop",
-            "--brightness", "--preserve-aspect", "--output-mode", "--dither",
-            "--quant-dither", "--tone-mapping", "--panel-order", "--mapping",
-            "--text-message", "--text-style", "--text-sine", "--verbose", "--offscreen",
+            "--output-mode", "plane-major", "row-major", "equal-slot",
+            "--pwm-bits", "--pwm-lsb-ns", "--camera-mode", "--auto-trim-dark",
+            "--pio-oe", "--frame-pause-us", "--no-rt", "--dither", "--temporal-dither",
+            "--tone-mapping", "--panel-order", "--mapping", "--preserve-aspect",
+            "--video-shader", "--demo", "-o, --dump-rgba", "-n, --frames",
+            "--text-style", "--text-sine", "--text-tracking", "CPU3",
         ):
-            self.assertIn(option, output)
-        self.assertNotIn("--gpio-cpu", output)
-        self.assertIn("CPU3", output)
+            self.assertIn(option, full)
+        for removed in ("--gpio-cpu", "--video-record", "--quant-dither", "--shader-aa",
+                        "--text-message"):
+            self.assertNotIn(removed, full)
+        display.assert_not_called()
+
+    def test_doctor_preflight_is_readonly_and_does_not_open_display(self):
+        code, display, output, error = self.invoke(["--doctor"])
+        self.assertEqual(code, 0, error)
+        for item in ("HUB75 Python Runtime Doctor", "Capabilities:", "Platform:",
+                     "CPU3 isolation:", "Device /dev/gpiomem0", "Device /dev/pio0",
+                     "Real-time scanner:"):
+            self.assertIn(item, output)
         display.assert_not_called()
 
 
@@ -403,8 +505,8 @@ class DemoOffscreenIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dump = Path(td) / "frame.rgba"
             result = _cli_subprocess(
-                ["--width", "128", "--height", "64", "--warmup", "0",
-                 "--frames", "3", "--dump", str(dump), *args],
+                ["--offscreen", "-W", "128", "-H", "64", "--warmup", "0",
+                 "-n", "3", "-o", str(dump), *args],
                 input=input, cwd=cwd,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -413,17 +515,17 @@ class DemoOffscreenIntegration(unittest.TestCase):
             return data
 
     def test_nonverbose_stays_quiet_on_stderr(self):
-        result = _cli_subprocess(["--frames", "2", "--warmup", "0"])
+        result = _cli_subprocess(["--offscreen", "--frames", "2", "--warmup", "0"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertIn("'scanned': 0", result.stdout)
 
     def test_forever_and_minus_one_run_until_sigint(self):
-        for flag in ("-1", "forever"):
-            with self.subTest(seconds=flag):
+        for extra in ((), ("--seconds", "-1"), ("--seconds", "forever")):
+            with self.subTest(seconds=extra):
                 process = subprocess.Popen(
                     [sys.executable, "-X", "faulthandler", "-m", "hub75gpu",
-                     "--seconds", flag],
+                     "--offscreen", *extra],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 )
                 try:
@@ -439,7 +541,7 @@ class DemoOffscreenIntegration(unittest.TestCase):
 
     def test_verbose_redirected_dashboard_and_auto_trim(self):
         result = _cli_subprocess([
-            "--verbose", "--seconds", "0.7", "--warmup", "0", "--retained",
+            "--offscreen", "--verbose", "--seconds", "0.7", "--warmup", "0", "--retained",
         ])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("\x1b", result.stderr)
@@ -448,13 +550,13 @@ class DemoOffscreenIntegration(unittest.TestCase):
             "Content FPS", "target 60", "Panel refresh     n/a",
             "CPU", "2s avg; 100% = 1 core", "RSS", "Input queue", "Latency avg",
             "Stage ms/frame", "Totals:", "weighted-bcm (plane-major)",
-            "curve CIE", "UI 500 ms", "Brightness 64/254", "playback speed 1x",
+            "curve CIE", "UI 500 ms", "Brightness 200/254", "playback speed 1x",
             "Dither temporal n/a  |  spatial 0 (offscreen: not applied)",
         ):
             self.assertIn(metric, result.stderr)
 
         trimmed = _cli_subprocess([
-            "--width", "192", "--height", "192", "--pwm-bits", "11",
+            "--offscreen", "--width", "192", "--height", "192", "--pwm-bits", "11",
             "--brightness", "64", "--auto-trim-dark", "--verbose",
             "--warmup", "0", "--frames", "1",
         ])
@@ -462,7 +564,7 @@ class DemoOffscreenIntegration(unittest.TestCase):
         self.assertIn("active bits 8/11", trimmed.stderr)
 
         untrimmed = _cli_subprocess([
-            "--width", "192", "--height", "192", "--pwm-bits", "11",
+            "--offscreen", "--width", "192", "--height", "192", "--pwm-bits", "11",
             "--brightness", "64", "--verbose", "--warmup", "0", "--frames", "1",
         ])
         self.assertEqual(untrimmed.returncode, 0, untrimmed.stderr)
@@ -479,7 +581,7 @@ class DemoOffscreenIntegration(unittest.TestCase):
         }
         process = subprocess.Popen(
             [sys.executable, "-X", "faulthandler", "-m", "hub75gpu",
-             "-v", "--retained", "--seconds", "forever"],
+             "--offscreen", "-v", "--retained", "--seconds", "forever"],
             stdout=subprocess.PIPE, stderr=slave, text=True, env=env,
         )
         os.close(slave)
@@ -541,21 +643,21 @@ class DemoOffscreenIntegration(unittest.TestCase):
             font_dir = root / "assets" / "testfont"
             font_fixture(font_dir)
 
-            # Long vs short aliases + bare font name in -F
+            # Long vs short aliases + bare font name in --text-style
             long_img = self.render_dump(
-                "--font", str(font_dir), "--text-message", "Hello",
+                "--font", str(font_dir), "--text", "Hello",
                 "--text-size", "24", "--text-y", "8", "--text-speed", "0",
                 "--text-style", ":1.2:80ff80:004080:0.1",
                 "--text-sine", "2:4:0",
                 cwd=root,
             )
             short_img = self.render_dump(
-                "-e", "Hello", "-E", "24", "-k", "8", "-R", "0",
-                "-F", "testfont:1.2:80ff80:004080:0.1", "-W", "2:4:0",
+                "-t", "Hello", "--text-size", "24", "--text-y", "8", "--text-speed", "0",
+                "--text-style", "testfont:1.2:80ff80:004080:0.1", "--text-sine", "2:4:0",
                 cwd=root,
             )
             individual_img = self.render_dump(
-                "--text", str(font_dir), "--text-message", "Hello", "--text-size", "24",
+                "--font", str(font_dir), "--text", "Hello", "--text-size", "24",
                 "--text-position", "2:8", "--text-speed", "0",
                 "--text-color", "#80ff80ff", "--text-weight", "1.2",
                 "--text-outline-color", "004080", "--text-outline-width", "0.1",
@@ -567,14 +669,14 @@ class DemoOffscreenIntegration(unittest.TestCase):
             # Standalone text uses black background
             self.assertEqual(long_img[-4:], bytes([0, 0, 0, 255]))
 
-            # Composable overlay over CPU backgrounds (lines, retained, cpu, scene, upload)
+            # Composable overlay over CPU backgrounds (lines, retained, scene, upload)
             for bg in (("--lines", "12"), ("--lines", "12", "--retained"),
-                       ("--mode", "cpu"), ("--mode", "retained"),
-                       ("--scene",), ("--upload",)):
+                       ("--demo", "lines"), ("--demo", "lines", "--retained"),
+                       ("--demo", "scene"), ("--demo", "upload")):
                 with self.subTest(background=bg):
                     plain = self.render_dump(*bg, cwd=root)
                     over = self.render_dump(
-                        *bg, "--font", str(font_dir), "-e", "Hello", "-R", "0",
+                        *bg, "--font", str(font_dir), "-t", "Hello", "--text-speed", "0",
                         "--text-color", "00ff00", "--text-outline-width", "0",
                         cwd=root,
                     )
@@ -587,9 +689,9 @@ class DemoOffscreenIntegration(unittest.TestCase):
                     self.assertEqual(plain[-4:], over[-4:])
 
             # Motion + wrapping vs --text-no-wrap
-            motion = ("--font", str(font_dir), "-e", "Hi", "--text-outline-width", "0",
+            motion = ("--font", str(font_dir), "-t", "Hi", "--text-outline-width", "0",
                       "--text-color", "00ff00", "--text-position", "110:2",
-                      "--text-direction", "1:0", "-R", "6000")
+                      "--text-direction", "1:0", "--text-speed", "6000")
             unwrapped = self.render_dump(*motion, "--text-no-wrap", cwd=root)
             self.assertFalse(any(unwrapped[1::4]))
             self.assertTrue(any(self.render_dump(*motion, cwd=root)[1::4]))
@@ -600,16 +702,16 @@ class DemoOffscreenIntegration(unittest.TestCase):
             font_dir = Path(td) / "font"
             font_fixture(font_dir)
 
-            expected = self.render_dump("--font", str(font_dir), "-e", "Hello ", "-R", "0")
+            expected = self.render_dump("--font", str(font_dir), "-t", "Hello ", "--text-speed", "0")
             for mode in ((), ("--retained",)):
                 with self.subTest(mode=mode):
                     data = self.render_dump(
-                        "--font", str(font_dir), "-e", "-", "-R", "0", *mode,
+                        "--font", str(font_dir), "-t", "-", "--text-speed", "0", *mode,
                         input="Ignored\n\nHello\n",
                     )
                     self.assertEqual(data, expected)
                     eof_data = self.render_dump(
-                        "--font", str(font_dir), "-e", "-", "-R", "0", *mode,
+                        "--font", str(font_dir), "-t", "-", "--text-speed", "0", *mode,
                         input="Hello ",
                     )
                     self.assertEqual(eof_data, expected)
@@ -617,8 +719,8 @@ class DemoOffscreenIntegration(unittest.TestCase):
             # Overlong and NUL-containing stdin records fail cleanly with code 1
             for bad in ("x" * 65536, "hello\0world"):
                 res = _cli_subprocess(
-                    ["--font", str(font_dir), "-e", "-", "--retained",
-                     "--frames", "10", "--warmup", "0"],
+                    ["--offscreen", "--font", str(font_dir), "-t", "-", "--retained",
+                     "-n", "10", "--warmup", "0"],
                     input=bad,
                 )
                 self.assertEqual(res.returncode, 1, res.stderr)
@@ -627,7 +729,7 @@ class DemoOffscreenIntegration(unittest.TestCase):
             # Partial record does not block SIGINT shutdown
             process = subprocess.Popen(
                 [sys.executable, "-X", "faulthandler", "-m", "hub75gpu",
-                 "--font", str(font_dir), "-e", "-", "--retained", "--seconds", "forever"],
+                 "--offscreen", "--font", str(font_dir), "-t", "-", "--retained", "--seconds", "forever"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
             try:
@@ -654,7 +756,7 @@ class DemoOffscreenIntegration(unittest.TestCase):
             red_video_fixture(video)
             plain = self.render_dump("--file", str(video))
             text = self.render_dump(
-                "--file", str(video), "--font", str(font_dir), "-e", "Hello", "-R", "0",
+                "--file", str(video), "--font", str(font_dir), "-t", "Hello", "--text-speed", "0",
                 "--text-outline-width", "0", "--text-color", "00ff00",
             )
             changed = sum(plain[i:i + 4] != text[i:i + 4] for i in range(0, len(plain), 4))
@@ -676,13 +778,13 @@ class DemoOffscreenIntegration(unittest.TestCase):
             shader = root / "solid.glsl"
             shader.write_text("void mainImage(out vec4 c, in vec2 p) { c = vec4(1, 0, 0, 1); }\n")
             args = (
-                "--file", str(shader), "--font", str(font_dir), "-e", "Hello", "-R", "0",
+                "--file", str(shader), "--font", str(font_dir), "-t", "Hello", "--text-speed", "0",
                 "--text-color", "00ff00", "--text-outline-width", "0",
             )
             plain = self.render_dump(*args)
             self.assertEqual(plain[-4:], bytes([255, 0, 0, 255]))
             self.assertTrue(any(plain[i + 1] > 100 for i in range(0, len(plain), 4)))
-            self.assertEqual(plain, self.render_dump(*args, "--shader-aa", "fxaa"))
+            self.assertEqual(plain, self.render_dump(*args, "--fxaa"))
 
 
 @unittest.skipUnless(h.capabilities()["video"], "FFmpeg-enabled build required")
@@ -691,14 +793,14 @@ class DemoNativeVideo(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "clip.y4m"
             video_fixture(path)
-            for mode in ("weighted-bcm", "weighted-bcm-plane-major", "bcm", "equal-slot"):
+            for mode in ("plane-major", "row-major", "equal-slot"):
                 with self.subTest(output_mode=mode):
                     output = Path(td) / f"{mode}.rgba"
                     result = _cli_subprocess([
-                        "--video", str(path), "--seconds", "0.35", "--fps", "10",
-                        "--width", "16", "--height", "16", "--chains", "1", "--ports", "1",
+                        "--offscreen", "-i", str(path), "-l", "--seconds", "0.35", "-f", "10",
+                        "-W", "16", "-H", "16", "-c", "1", "-p", "1",
                         "--preserve-aspect", "--output-mode", mode,
-                        "--brightness", "64", "--output", str(output),
+                        "-b", "64", "-o", str(output),
                     ])
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     submitted = re.search(r"'submitted': (\d+)", result.stdout)

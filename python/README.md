@@ -17,22 +17,24 @@ own validation. Free-threaded Python and subinterpreters are explicitly rejected
 From the repository root, in a virtual environment:
 
 ```sh
-sudo apt install build-essential pkg-config python3-dev python3-venv
+sudo apt install build-essential pkg-config python3-dev python3-venv \
+    libpng-dev libjpeg-dev libegl-dev libgles-dev libgbm-dev \
+    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install ./python                         # CPU, default
-python -c 'import hub75gpu as h; print(h.capabilities())'
+python -m pip install ./python       # auto-detects GPU+FFmpeg, falls back to CPU
+python -m hub75gpu --doctor
 ```
 
 Optional native image/font dependencies: `libpng-dev`, `libjpeg-dev`. Capabilities
 report whether PNG, JPEG and PNG-based SDF text were compiled. NumPy and Pillow
 are optional Python integrations, not installation requirements.
 
-For EGL/GLES shader rendering and FFmpeg video:
+To force a specific backend (for example, CPU-only without GLES/FFmpeg, or strict
+GPU failure if a library is missing):
 
 ```sh
-sudo apt install libegl-dev libgles-dev libgbm-dev \
-    libavcodec-dev libavformat-dev libavutil-dev libswscale-dev
+HUB75_BACKEND=cpu python -m pip install --no-cache-dir --force-reinstall ./python
 HUB75_BACKEND=gpu python -m pip install --no-cache-dir --force-reinstall ./python
 ```
 
@@ -50,7 +52,8 @@ publishing wheels; no fonts, shaders or large media assets are bundled.
 
 Build options:
 
-- `HUB75_BACKEND=cpu|gpu` (CPU by default).
+- `HUB75_BACKEND=auto|cpu|gpu` (`auto` by default: enables `gpu` when GLES/EGL/GBM
+  and FFmpeg `pkg-config` packages are installed, otherwise falls back to `cpu`).
 - `HUB75_BUILD_JOBS=2` controls native build concurrency.
 - `HUB75_CFLAGS_CPU=...` opts into target-specific native flags. The default avoids
   blindly using `-march=native` in distributable wheels; normal native optimization
@@ -71,6 +74,20 @@ python -m pip install python/dist/hub75gpu-*.whl
 The sdist includes native source/headers/Makefile; rebuilding does not require a
 checkout. `make -C python` is an in-place development convenience and requires
 setuptools; the obsolete capsule extension and distutils fallback were removed.
+
+## Starter Examples (`python/examples/`)
+
+For small, copy-pasteable starter scripts (defaulting to `-W 64 -H 64 --gpio`, with
+`--offscreen` to run without panels), see
+[`examples/README.md`](examples/README.md) or run the guided launcher:
+
+```sh
+python3 python/examples/quickstart.py
+python3 python/examples/01_pixel_buffer.py   # bytearray / NumPy / Pillow -> upload_frame()
+python3 python/examples/02_draw_and_text.py  # Native DrawList + scrolling SDF text
+python3 python/examples/03_shader.py         # GLSL shader + FXAA + live text overlay
+python3 python/examples/04_video.py clip.mp4 --crt --preserve-aspect
+```
 
 ## Safe first frame (no GPIO)
 
@@ -378,35 +395,38 @@ text rotation raises `UnsupportedError`.
 
 ## CLI (`python -m hub75gpu`)
 
-`python -m hub75gpu` mirrors `example_runtime` while preserving Python safety
-defaults: **`--offscreen` is the default** and **`--gpio` requires
-`--acknowledge-wiring`**.
+`python -m hub75gpu` mirrors `example_runtime` CLI options and defaults:
+**`--gpio` is the default** (pass `--offscreen` to render without opening GPIO),
+default brightness is `200`, default `--seconds` is `forever`, default
+`--warmup` is `50`, and default `--demo` is `lines`.
 
-Key options (run `python3 -m hub75gpu --help` for the complete list):
+Key options (run `python3 -m hub75gpu -h` for common options or `--help-all` for
+the full option reference):
 
-- **Output & topology:** `--output-mode weighted-bcm-plane-major|weighted-bcm|bcm|equal-slot`
-  (default: `weighted-bcm-plane-major`; `bcm` aliases `weighted-bcm`),
-  `--width`, `--height`, `--panel-width`, `--panel-height`, `--chains`, `--ports`
-  (omitted `--chains`/`--ports` are inferred from panel size; non-divisible
-  dimensions are rejected), `--fps`, `--bit-depth`, `--queue-depth`,
-  `--brightness 0..254` (default `64`), `--pwm-bits`, `--pwm-lsb-ns`,
-  `--frame-pause-us`, `--color-curve cie|gamma`, `--gamma`, `--dither`/`-l 0..10`,
-  `--quant-dither`/`-q` (equal-slot only), `--tone-mapping`, `--tone-level`,
-  `--panel-order`, `--mapping`, `--no-rt`, `--pio-oe`, `--video-record`,
-  `--auto-trim-dark`.
-- **Content & media:** `--file PATH` (case-insensitive extension dispatch:
-  `.glsl`/`.frag`/`.fs` shaders vs `.mp4`/`.m4v`/`.mkv`/`.webm`/`.mov`/`.avi`/`.mpg`/`.mpeg`/`.ts`
-  videos), `--shader-aa off|fxaa`, `--speed 0.001..100`, `--loop`,
-  `--preserve-aspect`, `--video FILE` (looping video shortcut), `--mode cpu|retained|scene|text|shader|video`,
-  `--retained`, `--scene`, `--shadows`, `--upload`, `--lines N`,
-  `--seconds N|-1|forever`, `--frames N`, `--warmup N`, `--output`/`--dump PATH`.
-- **Composable text overlays + live stdin:** `--text`/`--font DIR`,
-  `--text-message`/`-e TEXT` (`-` reads nonblocking blank-line-delimited records
-  from stdin), `--text-size`/`-E`, `--text-position X:Y`, `--text-y`/`-k`,
-  `--text-direction X:Y`, `--text-speed`/`-R`, `--text-color`, `--text-weight`,
-  `--text-tracking`, `--text-outline-color`, `--text-outline-width`,
-  `--text-style`/`-F`, `--text-sine`/`-W`, `--text-no-wrap`. Composited over any
-  background (CPU, scene, upload, shader, video, or standalone black).
+- **Output & topology:** `--gpio` (default), `--offscreen`,
+  `--output-mode plane-major|row-major|equal-slot` (default: `plane-major`),
+  `-W`/`--width`, `-H`/`--height`, `--panel-width`, `--panel-height`,
+  `-c`/`--chains`, `-p`/`--ports` (omitted chains/ports are inferred from panel
+  size; non-divisible dimensions are rejected), `-f`/`--fps`, `--bit-depth`,
+  `--queue-depth`, `-b`/`--brightness 0..254` (default `200`), `--pwm-bits`,
+  `--pwm-lsb-ns`, `--frame-pause-us`, `--color-curve cie|gamma`, `--gamma`,
+  `-d`/`--dither 0..10`, `--temporal-dither` (equal-slot only),
+  `--tone-mapping`, `--tone-level`, `--panel-order`, `--mapping`, `--no-rt`,
+  `--pio-oe`, `--camera-mode`, `--auto-trim-dark`.
+- **Content & media:** `-i`/`--file PATH` (case-insensitive extension dispatch:
+  `.glsl`/`.frag`/`.fs` shaders vs `.mp4`/`.m4v`/`.mkv`/`.webm`/`.mov`/`.avi`/`.mpg`/`.mpeg`/`.ts`/`.y4m`
+  videos), `--fxaa`, `--bloom N`, `--bloom-threshold N`, `-s`/`--speed 0.001..100`,
+  `-l`/`--loop`, `--preserve-aspect`, `--video-shader PATH`,
+  `--demo lines|scene|upload` (default: `lines`), `--retained`, `--shadows`,
+  `--lines N`, `--seconds N|-1|forever` (default: `forever`), `-n`/`--frames N`,
+  `--warmup N` (default: `50`), `-o`/`--dump-rgba PATH`.
+- **Composable text overlays + live stdin:** `-t`/`--text TEXT` (`-` reads
+  nonblocking blank-line-delimited records from stdin), `--font DIR`,
+  `--text-size`, `--text-position X:Y`, `--text-y`, `--text-direction X:Y`,
+  `--text-speed`, `--text-color`, `--text-weight`, `--text-tracking`,
+  `--text-outline-color`, `--text-outline-width`, `--text-style`,
+  `--text-sine`, `--text-no-wrap`. Composited over any background (CPU, scene,
+  upload, shader, video, or standalone black).
 - **Live dashboard:** `-v`/`--verbose` renders a 500 ms status dashboard to
   stderr (TTY alternate-screen with fixed 16-color palette and `NO_COLOR`/narrow
   clipping support, or plain redirected snapshots).
@@ -414,19 +434,18 @@ Key options (run `python3 -m hub75gpu --help` for the complete list):
 Example offscreen shader + FXAA + text overlay with live dashboard:
 
 ```sh
-PYTHONPATH=python python3 -m hub75gpu \
-  --file shaders/cartoon.glsl --shader-aa fxaa --speed 0.75 \
-  --font assets/roboto -e "HELLO HUB75" -R 24 -v --seconds 5
+PYTHONPATH=python python3 -m hub75gpu --offscreen \
+  -i shaders/cartoon.glsl --fxaa -s 0.75 \
+  --font assets/roboto -t "HELLO HUB75" --text-speed 24 -v --seconds 5
 ```
 
 For a verified Pi 5 physical panel setup (keep producers off CPU3):
 
 ```sh
 taskset -c 0-2 env PYTHONPATH=python python3 -m hub75gpu \
-  --video /path/to/clip.mp4 --seconds 30 \
-  --gpio --acknowledge-wiring \
-  --output-mode weighted-bcm-plane-major --pwm-bits 11 --pwm-lsb-ns 130 \
-  --color-curve cie --brightness 64 --preserve-aspect
+  -i /path/to/clip.mp4 -l --seconds 30 \
+  --output-mode plane-major --pwm-bits 11 --pwm-lsb-ns 130 \
+  --color-curve cie -b 64 --preserve-aspect
 ```
 
 ## Statistics, testing and migration

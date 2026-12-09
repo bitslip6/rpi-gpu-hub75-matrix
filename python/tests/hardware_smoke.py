@@ -1,6 +1,6 @@
 """Explicit GPIO smoke test. NEVER imported/discovered by the normal test suite.
 
-HUB75_TEST_GPIO=1 python python/tests/hardware_smoke.py --acknowledge-wiring
+HUB75_TEST_GPIO=1 taskset -c 0-2 python python/tests/hardware_smoke.py
 Verify wiring, voltage, HAT and topology before authorizing physical output.
 """
 import argparse
@@ -11,14 +11,13 @@ import hub75gpu as h
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--acknowledge-wiring", action="store_true")
     parser.add_argument("--ports", type=int, default=1)
     parser.add_argument("--chains", type=int, default=1)
     parser.add_argument("--panel-width", type=int, default=64)
     parser.add_argument("--panel-height", type=int, default=64)
     args = parser.parse_args()
-    if os.environ.get("HUB75_TEST_GPIO") != "1" or not args.acknowledge_wiring:
-        parser.error("requires HUB75_TEST_GPIO=1 and --acknowledge-wiring; no GPIO activated")
+    if os.environ.get("HUB75_TEST_GPIO") != "1":
+        parser.error("requires HUB75_TEST_GPIO=1; no GPIO activated")
     config = h.DisplayConfig(width=args.panel_width*args.chains, height=args.panel_height*args.ports,
                             panel_width=args.panel_width, panel_height=args.panel_height,
                             ports=args.ports, chains=args.chains, brightness=32, offscreen=False)
