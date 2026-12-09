@@ -174,12 +174,23 @@ h75_status h75_runtime_play_file(h75_runtime *r, const char *path, bool video, b
  * applied to the background before compositing the overlay. */
 h75_status h75_runtime_play_shader(h75_runtime *r, const char *path, float time_scale,
                                    bool fxaa, h75_resource *overlay, h75_error *e);
+/* Extended shader playback with optional FXAA and half-resolution GPU bloom.
+ * bloom controls glow strength in [0, 4] (0 disables bloom); bloom_threshold in
+ * [0, 1] sets the bright-pass extraction threshold (default 0.65). */
+h75_status h75_runtime_play_shader_ex(h75_runtime *r, const char *path, float time_scale,
+                                      bool fxaa, float bloom, float bloom_threshold,
+                                      h75_resource *overlay, h75_error *e);
 /* Play a local video file through a Shadertoy-compatible GLSL post-process
  * shader (decoded video frames are uploaded to iChannel0; optional FXAA).
  * Shader frames render at display FPS while video frames advance by PTS. */
 h75_status h75_runtime_play_video_shader(h75_runtime *r, const char *video_path,
                                          const char *shader_path, bool loop, float time_scale,
                                          bool fxaa, h75_resource *overlay, h75_error *e);
+/* Extended video-shader playback with optional FXAA and half-resolution GPU bloom. */
+h75_status h75_runtime_play_video_shader_ex(h75_runtime *r, const char *video_path,
+                                            const char *shader_path, bool loop, float time_scale,
+                                            bool fxaa, float bloom, float bloom_threshold,
+                                            h75_resource *overlay, h75_error *e);
 h75_status h75_runtime_content_ready(h75_runtime *r, int timeout_ms, h75_error *e);
 h75_status h75_runtime_pause(h75_runtime *r, bool paused, h75_error *e);
 h75_status h75_runtime_stop_content(h75_runtime *r, int timeout_ms, h75_error *e);
