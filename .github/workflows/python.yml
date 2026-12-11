@@ -84,7 +84,7 @@ jobs:
       - name: Run installed Python API tests (no GPIO)
         run: python -X faulthandler -m unittest discover -s python/tests -v
       - name: CLI smoke test
-        run: python -m hub75gpu --seconds .1
+        run: python -m hub75gpu --offscreen --seconds .1
       - name: Type-check implementation and stubs
         if: matrix.python == '3.13'
         run: |
