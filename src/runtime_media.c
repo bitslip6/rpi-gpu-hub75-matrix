@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 extern const char *shadertoy_header, *vertex_shader_source;
@@ -503,6 +504,17 @@ static h75_status shader_open(h75_media *m, const char *path, bool fxaa, float b
     glViewport(0, 0, (GLsizei)m->width, (GLsizei)m->height);
     glUniform3f(glGetUniformLocation(m->program, "iResolution"), (float)m->width, (float)m->height,
                 1);
+    GLint date_loc = glGetUniformLocation(m->program, "iDate");
+    if (date_loc >= 0) {
+        struct timespec now_ts;
+        struct tm now_tm;
+        clock_gettime(CLOCK_REALTIME, &now_ts);
+        localtime_r(&now_ts.tv_sec, &now_tm);
+        float sec_of_day = (float)(now_tm.tm_hour * 3600 + now_tm.tm_min * 60 + now_tm.tm_sec) +
+                           (float)now_ts.tv_nsec * 1e-9f;
+        glUniform4f(date_loc, (float)(now_tm.tm_year + 1900), (float)now_tm.tm_mon,
+                    (float)now_tm.tm_mday, sec_of_day);
+    }
     for (unsigned i = 0; i < 4; i++) {
         char uniform[32];
         if (m->video && i == 0) {
