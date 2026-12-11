@@ -16,8 +16,9 @@ EXAMPLES_DIR = PACKAGE_DIR / "examples"
 
 def _run_script(script: Path, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
-    existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{PACKAGE_DIR}{os.pathsep}{existing}" if existing else str(PACKAGE_DIR)
+    if list((PACKAGE_DIR / "hub75gpu").glob("_native*.so")):
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{PACKAGE_DIR}{os.pathsep}{existing}" if existing else str(PACKAGE_DIR)
     return subprocess.run(
         [sys.executable, str(script), *args],
         cwd=str(cwd) if cwd else None,
