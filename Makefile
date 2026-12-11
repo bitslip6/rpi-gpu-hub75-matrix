@@ -361,7 +361,7 @@ RT_TEST_SOURCES = src/gpio_rt.c tests/unit/fake_gpio_rt.c
 RT_TEST_DEPS = $(RT_TEST_SOURCES) include/gpio_rt.h tests/unit/fake_gpio_rt.h
 RT_TEST_FLAGS = -DH75_RT_TESTING
 PIO_TEST_SOURCES = src/pio_oe.c tests/unit/fake_pio_oe.c
-PIO_TEST_DEPS = $(PIO_TEST_SOURCES) include/pio_oe.h tests/unit/fake_pio_oe.h
+PIO_TEST_DEPS = $(PIO_TEST_SOURCES) include/pio_oe.h include/rp1_pio_uapi.h tests/unit/fake_pio_oe.h
 PIO_TEST_FLAGS = -DH75_PIO_OE_TESTING
 
 $(BUILDDIR)/test_gpio_affinity: tests/unit/test_gpio_affinity.c $(AFFINITY_TEST_DEPS) | $(BUILDDIR)

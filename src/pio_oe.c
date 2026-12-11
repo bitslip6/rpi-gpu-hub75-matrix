@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 #ifdef H75_PIO_OE_TESTING
-#include <misc/rp1_pio_if.h>
+#include "rp1_pio_uapi.h"
 extern int h75_fake_pio_open(const char *path, int flags);
 extern int h75_fake_pio_close(int fd);
 extern int h75_fake_pio_ioctl(int fd, unsigned long req, void *arg);
@@ -24,7 +24,7 @@ extern int h75_fake_pio_set_feeder_sched(int policy, int prio);
 #define PIO_CLOCK_HZ h75_fake_pio_clock_hz
 #define PIO_SET_FEEDER_SCHED(pol, sp) h75_fake_pio_set_feeder_sched((pol), (sp)->sched_priority)
 #else
-#include <misc/rp1_pio_if.h>
+#include "rp1_pio_uapi.h"
 #define PIO_OPEN open
 #define PIO_CLOSE close
 #define PIO_IOCTL ioctl
