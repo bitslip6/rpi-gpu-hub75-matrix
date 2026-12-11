@@ -1,7 +1,7 @@
 #define _GNU_SOURCE
 #include "fake_pio_oe.h"
 #include <errno.h>
-#include <misc/rp1_pio_if.h>
+#include "rp1_pio_uapi.h"
 #include <string.h>
 #include <time.h>
 
