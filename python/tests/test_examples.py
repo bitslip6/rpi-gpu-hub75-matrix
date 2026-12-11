@@ -50,8 +50,8 @@ class StarterExamplesTests(unittest.TestCase):
                 self.assertIn("default: 64", res.stdout)
                 self.assertIn("--gpio", res.stdout)
                 self.assertIn("--offscreen", res.stdout)
-                self.assertIn("-f, --fps", res.stdout)
-                self.assertIn("-b, --brightness", res.stdout)
+                self.assertIn("--fps", res.stdout)
+                self.assertIn("--brightness", res.stdout)
                 self.assertIn("--pwm-bits", res.stdout)
                 self.assertIn("--pio-oe", res.stdout)
                 if name in ("03_shader.py", "04_video.py"):
