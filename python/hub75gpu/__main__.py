@@ -18,7 +18,7 @@ import struct
 import sys
 import termios
 import time
-from typing import Any, TextIO
+from typing import Any, Mapping, TextIO
 
 import hub75gpu as h
 
@@ -464,7 +464,7 @@ class _Dashboard:
         self._started = 0
         self._previous_ns = 0
         self._previous_cpu = 0
-        self._previous: dict[str, Any] | None = None
+        self._previous: Mapping[str, Any] | None = None
         self._cpu_window = _CpuWindow()
 
     def begin(self, display: h.Display) -> None:
