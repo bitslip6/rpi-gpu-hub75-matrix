@@ -3,6 +3,7 @@
 /* CLI only. Shared by ./example --runtime and the native runtime demo.
  * Offscreen by default; never use --gpio before verifying wiring/topology. */
 #include "hub75_runtime.h"
+#include "util.h"
 #include "runtime_dashboard_metrics.h"
 #include "runtime_text.h"
 #include <errno.h>
@@ -379,7 +380,7 @@ static void runtime_demo_print_help(void) {
          "      --text-size N           Font height in pixels, 0<N<=256 (default: 16)\n"
          "      --text-color HEX        Fill color as RRGGBB[AA] (default: FFFFFFFF)\n"
          "      --text-position X:Y     Starting X:Y position in pixels (default: 2:2)\n"
-         "      --text-speed N          Scroll speed in pixels/sec; 0=static (default: 20)\n"
+         "      --text-speed N          Scroll speed in pixels per second; 0=static (default: 20)\n"
          "\n"
          "Run Control & Help:\n"
          "      --seconds N|forever     Stop after N seconds, or 'forever' (default: forever)\n"
@@ -526,7 +527,7 @@ static void runtime_demo_print_help_all(void) {
           "      --text-y N              Override only the vertical Y position in pixels.\n"
           "      --text-direction X:Y    Scroll direction vector, components -1..1 (default: -1:0,\n"
           "                              scrolling left).\n"
-          "      --text-speed N          Scroll speed in pixels/sec (default: 20; 0 = static).\n"
+          "      --text-speed N          Scroll speed in pixels per second (default: 20; 0 = static).\n"
           "      --text-color HEX        Fill color as RRGGBB or RRGGBBAA, optional '#' prefix\n"
           "                              (default: FFFFFFFF).\n"
           "      --text-weight N         SDF stroke weight, 0 < N <= 4 (default: 1.0).\n"
@@ -561,6 +562,7 @@ static void runtime_demo_print_help_all(void) {
          "      --warmup N              Warmup frames excluded from JSON benchmark summary\n"
          "                              printed to stdout on exit (default: 50).\n"
          "  -o, --dump-rgba PATH        Write final framebuffer as raw RGBA8 bytes (WxHx4) on exit.\n"
+         "      --dump-png PATH         Write final framebuffer as an RGBA PNG image on exit.\n"
          "  -v, --verbose               Live runtime dashboard on stderr (500 ms refresh; honors\n"
          "                              NO_COLOR; uses alternate screen on interactive TTYs).\n"
          "      --doctor                Run a read-only preflight check of build capabilities,\n"
@@ -759,7 +761,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
     float speed = 1.f, shader_bloom = 0.f, bloom_threshold = 0.65f;
     bool ports_set = false, chains_set = false, verbose = false, speed_set = false,
          lines_set = false, demo_set = false, bloom_set = false, bloom_threshold_set = false;
-    const char *dump = NULL, *media = NULL, *video_shader = NULL;
+    const char *dump = NULL, *dump_png = NULL, *media = NULL, *video_shader = NULL;
     runtime_text_options text_options = runtime_text_defaults();
     bool video = false, loop = false, retained = false, upload = false, scene = false,
          shadows = false, shader_fxaa = false;
@@ -833,7 +835,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
             continue;
         }
         enum {
-            OPT_NONE, OPT_FILE, OPT_VIDEO_SHADER, OPT_DUMP, OPT_DEMO, OPT_OUTPUT_MODE,
+            OPT_NONE, OPT_FILE, OPT_VIDEO_SHADER, OPT_DUMP, OPT_DUMP_PNG, OPT_DEMO, OPT_OUTPUT_MODE,
             OPT_COLOR_CURVE, OPT_SPEED, OPT_BLOOM, OPT_BLOOM_THRESHOLD, OPT_GAMMA, OPT_SECONDS,
             OPT_WIDTH, OPT_HEIGHT, OPT_PORTS, OPT_CHAINS, OPT_PANEL_WIDTH, OPT_PANEL_HEIGHT,
             OPT_FPS, OPT_BRIGHTNESS, OPT_DITHER, OPT_BIT_DEPTH, OPT_PWM_BITS, OPT_PWM_LSB_NS,
@@ -842,6 +844,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
         if (!strcmp(option, "--file") || !strcmp(option, "-i")) kind = OPT_FILE;
         else if (!strcmp(option, "--video-shader")) kind = OPT_VIDEO_SHADER;
         else if (!strcmp(option, "--dump-rgba") || !strcmp(option, "-o")) kind = OPT_DUMP;
+        else if (!strcmp(option, "--dump-png")) kind = OPT_DUMP_PNG;
         else if (!strcmp(option, "--demo")) kind = OPT_DEMO;
         else if (!strcmp(option, "--output-mode")) kind = OPT_OUTPUT_MODE;
         else if (!strcmp(option, "--color-curve")) kind = OPT_COLOR_CURVE;
@@ -900,6 +903,12 @@ static int hub75_runtime_demo(int argc, char **argv) {
             if (!arg[0])
                 return runtime_demo_argument_error(option, NULL);
             dump = arg;
+            continue;
+        }
+        if (kind == OPT_DUMP_PNG) {
+            if (!arg[0])
+                return runtime_demo_argument_error(option, NULL);
+            dump_png = arg;
             continue;
         }
         if (kind == OPT_DEMO) {
@@ -1300,21 +1309,33 @@ static int hub75_runtime_demo(int argc, char **argv) {
     runtime_demo_dashboard_end(&dashboard);
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGTERM, &old_term, NULL);
-    if (!s && dump) {
+    if (!s && (dump || dump_png)) {
         size_t bytes = (size_t)c.width * c.height * 4;
         void *rgba = malloc(bytes);
         if (!rgba)
             s = H75_MEMORY;
         else {
             s = h75_runtime_read(r, rgba, bytes, &e);
-            FILE *file = fopen(dump, "wb");
-            if (!file)
-                s = H75_IO;
-            else {
-                if (fwrite(rgba, 1, bytes, file) != bytes)
+            if (!s && dump) {
+                FILE *file = fopen(dump, "wb");
+                if (!file)
                     s = H75_IO;
-                if (fclose(file))
+                else {
+                    if (fwrite(rgba, 1, bytes, file) != bytes)
+                        s = H75_IO;
+                    if (fclose(file))
+                        s = H75_IO;
+                }
+            }
+            if (!s && dump_png) {
+                if (!(hub75_runtime_capabilities() & HUB75_CAP_PNG)) {
+                    snprintf(e.message, sizeof(e.message), "PNG support not built in");
+                    s = H75_UNSUPPORTED;
+                } else if (png_write_rgba8(dump_png, (const uint8_t *)rgba,
+                                           (int)c.width, (int)c.height, (int)c.width * 4) != 0) {
+                    snprintf(e.message, sizeof(e.message), "failed to write PNG '%s'", dump_png);
                     s = H75_IO;
+                }
             }
             free(rgba);
         }

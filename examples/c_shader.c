@@ -162,7 +162,7 @@ int main(int argc, char **argv) {
             overlay = h75_resource_new(H75_DRAWLIST, &err);
             if (text && overlay) {
                 float pos[2] = {(float)width, (float)(height / 3u)};
-                float dir[2] = {-1.0f, 0.0f}, speed = 36.0f, outline_w = 0.12f;
+                float dir[2] = {-1.0f, 0.0f}, speed = 36.0f /* pixels per second */, outline_w = 0.12f;
                 float color[4] = {255, 255, 160, 255}, outline[4] = {0, 0, 0, 255};
                 h75_resource_set(text, "position", pos, 2, &err);
                 h75_resource_set(text, "direction", dir, 2, &err);

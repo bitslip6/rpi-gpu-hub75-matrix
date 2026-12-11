@@ -92,7 +92,7 @@ black. Add `--lines N` for the CPU line demo behind the text, or select
 | `--text-position X:Y` | | Initial position; `2:2` |
 | `--text-y N` | | Set only the vertical position |
 | `--text-direction X:Y` | | Direction components in `-1..1`; `-1:0` (leftward) |
-| `--text-speed N` | | Pixels/second; `20`. Zero makes text static |
+| `--text-speed N` | | Scroll speed in pixels per second; `20`. Zero makes text static |
 | `--text-color RRGGBB[AA]` | | Fill color; `FFFFFFFF` |
 | `--text-weight N` | | Weight, `0 < N <= 4`; `1` |
 | `--text-tracking N` | | Glyph spacing, `-256..256`; `0` |

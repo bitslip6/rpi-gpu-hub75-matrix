@@ -1868,7 +1868,7 @@ void usage(__attribute__((unused))int argc, char **argv) {
         "     -k <y_pos>        text overlay vertical position    (default 0)\n"
         "     -F <f:w:c:o:ow>  text font:weight:color:outline_color:outline_width\n"
         "                       (e.g. roboto:1.2:80ff80:004080:0.15) outline_width 0.0-1.0, default 0.1\n"
-        "     -R <speed>        text scroll speed in pixels/sec   (default 128, 0=static)\n"
+        "     -R <speed>        text scroll speed in pixels per second (default 128, 0=static)\n"
         "     -W <f:a:s>        sine overlay frequency:amplitude:offset_speed (e.g. 2:24.5:1)\n"
         "                       waves across display : pixels : radians/sec (0 freezes, negative reverses)\n"
         "                       -k sets the unshifted top edge; leave room above and below\n"
