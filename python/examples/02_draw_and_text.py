@@ -89,7 +89,7 @@ def main() -> None:
 
         # Calls C `h75_text_new()`: creates a retained text object.
         # C caches the rasterized glyph bitmap and only re-rasterizes if text/style
-        # changes; scrolling (`speed` px/sec along `direction`) just shifts the blit.
+        # changes; scrolling (`speed` in pixels per second along `direction`) just shifts the blit.
         # Set `speed=0` for static text.
         banner = h.Text(
             font, args.text,

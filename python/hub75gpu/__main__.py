@@ -753,7 +753,7 @@ Text Overlay (composited on top of background, or black if standalone):
       --text-size N           Font height in pixels, 0<N<=256 (default: 16)
       --text-color HEX        Fill color as RRGGBB[AA] (default: FFFFFFFF)
       --text-position X:Y     Starting X:Y position in pixels (default: 2:2)
-      --text-speed N          Scroll speed in pixels/sec; 0=static (default: 20)
+      --text-speed N          Scroll speed in pixels per second; 0=static (default: 20)
 
 Run Control & Help:
       --seconds N|forever     Stop after N seconds, or 'forever' (default: forever)
@@ -907,7 +907,7 @@ background is solid black (add --lines N or --demo lines to draw behind text).
       --text-y N              Override only the vertical Y position in pixels.
       --text-direction X:Y    Scroll direction vector, components -1..1 (default: -1:0,
                               scrolling left).
-      --text-speed N          Scroll speed in pixels/sec (default: 20; 0 = static).
+      --text-speed N          Scroll speed in pixels per second (default: 20; 0 = static).
       --text-color HEX        Fill color as RRGGBB or RRGGBBAA, optional '#' prefix
                               (default: FFFFFFFF).
       --text-weight N         SDF stroke weight, 0 < N <= 4 (default: 1.0).

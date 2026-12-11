@@ -578,6 +578,7 @@ class Text(_Resource):
     def __init__(self, font: Font, text: str, *, position: Sequence[float] = (0, 0),
                  color: Color = (255, 255, 255, 255), speed: float = 0,
                  direction: Sequence[float] = (-1, 0)):
+        """Create an SDF text item; ``speed`` is scroll speed in pixels per second (0 = static)."""
         self._handle = _native.text(font._handle, text)
         self.position = tuple(position)
         self.color = _rgba(color)
