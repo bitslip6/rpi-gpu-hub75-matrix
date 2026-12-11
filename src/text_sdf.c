@@ -15,11 +15,6 @@
 #include "text_sdf.h"
 #include "compositor.h"
 
-/* Forward declaration for bilinear sampler used in font scaling and rendering
- */
-static float sdf_sample_gray8_bilinear(const sdf_glyph_t *glyph, float fx,
-                                       float fy);
-
 /*
  * CSV loader for metrics:
  * char,advance_width,bearing_x,bearing_y,width,height,path Simple, robust
@@ -661,8 +656,6 @@ static void _sdf_text_apply_size(sdf_text_t *t);
  */
 static inline const sdf_glyph_t *font_glyph(const sdf_font_t *font,
                                             unsigned ch);
-static float sdf_sample_gray8_bilinear(const sdf_glyph_t *glyph, float fx,
-                                       float fy);
 
 static void _normalize_dir(float *dx, float *dy) {
   float x = *dx, y = *dy;
@@ -942,82 +935,130 @@ void sdf_text_render(sdf_text_t *t, uint8_t *dst, int w, int h, int row_stride,
 
   int max_y = 0;
   int max_x = 0;
-  // Main render loop over all glyphs
+  int union_x0 = w, union_y0 = h, union_x1 = 0, union_y1 = 0;
+
+  // Pass 1: compute union bounding box of all visible glyphs on the canvas.
   for (size_t i = 0; i < t->_glyph_count; ++i) {
-    // get glyph for character
     const unsigned ch = t->_glyph_indices[i] & 0xFFu;
     const sdf_glyph_t *g = font_glyph(t->font, ch);
     if (!g || !g->pixels || g->width == 0 || g->height == 0) {
-      // TODO: fix rendering code 32 (space) to not use fallback box glyph
-      // debug("degenerate glyph for char code %u, skipping\n", ch);
       continue;
     }
 
-    // Top-left of glyph in canvas (floating), baseline origin is (t->x, baseline_y)
     const float gx0f = t->x + (float)t->_ofs_x[i];
     const float gy0f = baseline_y + (float)t->_ofs_y[i];
 
-    // Compute clipped integer bounds on canvas, expand by glow/outline/weight
-    float effect_pad = t->effects.glow_radius;
-    if (t->effects.outline_width > effect_pad) {
-        effect_pad = t->effects.outline_width;
-    }
-    effect_pad += 1.0f;
-    int x0 = MAX(0, (int)floorf(gx0f - effect_pad));
-    int y0 = MAX(0, (int)floorf(gy0f - (effect_pad)));
-    int x1 = MIN(w, (int)ceilf(gx0f + (float)g->width + effect_pad));
-    int y1 = MIN(h, (int)ceilf(gy0f + (float)g->height + effect_pad));
-
-
-    // skip degenerate glyphs
+    // Bounds whose pixel centers (ix - gx0f + 0.5) fall inside [0, g->width]
+    // so border texels are never smeared outside the glyph bitmap.
+    int x0 = MAX(0, (int)ceilf(gx0f - 0.5f));
+    int y0 = MAX(0, (int)ceilf(gy0f - 0.5f));
+    int x1 = MIN(w, (int)floorf(gx0f + (float)g->width - 0.5f) + 1);
+    int y1 = MIN(h, (int)floorf(gy0f + (float)g->height - 0.5f) + 1);
     if (x0 >= x1 || y0 >= y1) {
-      // debug("clipped glyph for char code %u is outside canvas, skipping\n",
-      // ch);
       continue;
     }
 
-    Normal W = Normal_clamp(0.5f + (1.0f - t->effects.weight));
-    Normal I = W + t->effects.outline_width;
-    Normal O = W - t->effects.outline_width;
-
-    RGBA fill = t->color;
-    RGBA stroke = t->effects.outline_color;
-    RGBA glow = t->effects.glow_color;
-
-    if (y1 > max_y) { max_y = y1; }
-    if (x1 > max_x) { max_x = x1; }
-
-    for (int iy = y0; iy < y1; ++iy) {
-      uint8_t *p = dst + (iy * row_stride) + (x0 * 4);
-      for (int ix = x0; ix < x1; ++ix) {
-        // Local coords inside glyph (continuous), pixel center at +0.5
-        const float fx = ((float)ix - gx0f) + 0.5f;
-        const float fy = ((float)iy - gy0f) + 0.5f;
-        const float sample = sdf_sample_gray8_bilinear(g, fx, fy);
-
-        Normal a = sdf_coverage_smooth(sample,  W, t->softness);
-        Normal a2 = t->effects.outline_width > 0.0f
-                        ? sdf_outline_slab(sample, I, O, t->effects.outline_smooth) : 0.0f;
-        Normal a3 = t->effects.glow_radius > 0.0f
-                        ? sdf_glow_smooth(sample, I, t->effects.glow_radius) : 0.0f;
-	    Normal g = step_difference(a3, MAX(a, a2));
-
-        fill.a = (uint8_t)(t->color.a * a);
-        // printf("fill: %d, color.a:%d, = %f\n", fill.a, t->color.a, (double)a);
-        stroke.a = (uint8_t)(t->effects.outline_color.a * a2);
-        glow.a = (uint8_t)(t->effects.glow_color.a * g);
-        
-        composite_rgba((RGBA*)p, &glow,   (RGBA*)p);
-        composite_rgba((RGBA*)p, &fill,   (RGBA*)p);
-        composite_rgba((RGBA*)p, &stroke, (RGBA*)p);
-
-        p += 4;
-      }
-    }
+    if (x0 < union_x0) union_x0 = x0;
+    if (y0 < union_y0) union_y0 = y0;
+    if (x1 > union_x1) union_x1 = x1;
+    if (y1 > union_y1) union_y1 = y1;
+    if (x1 > max_x) max_x = x1;
+    if (y1 > max_y) max_y = y1;
   }
 
   t->dimensions.y = max_y;
   t->dimensions.x = max_x;
+
+  if (union_x0 >= union_x1 || union_y0 >= union_y1) {
+    return;
+  }
+
+  const int field_w = union_x1 - union_x0;
+  const int field_h = union_y1 - union_y0;
+  uint8_t *sdf_field = (uint8_t *)calloc((size_t)field_w * (size_t)field_h, sizeof(uint8_t));
+  if (!sdf_field) {
+    return;
+  }
+
+  // Pass 2: max-merge all glyph SDFs into a single unified distance field so
+  // overlapping glyphs share one continuous fill/outline without inter-glyph halos.
+  for (size_t i = 0; i < t->_glyph_count; ++i) {
+    const unsigned ch = t->_glyph_indices[i] & 0xFFu;
+    const sdf_glyph_t *g = font_glyph(t->font, ch);
+    if (!g || !g->pixels || g->width == 0 || g->height == 0) {
+      continue;
+    }
+
+    const float gx0f = t->x + (float)t->_ofs_x[i];
+    const float gy0f = baseline_y + (float)t->_ofs_y[i];
+
+    int x0 = MAX(union_x0, (int)ceilf(gx0f - 0.5f));
+    int y0 = MAX(union_y0, (int)ceilf(gy0f - 0.5f));
+    int x1 = MIN(union_x1, (int)floorf(gx0f + (float)g->width - 0.5f) + 1);
+    int y1 = MIN(union_y1, (int)floorf(gy0f + (float)g->height - 0.5f) + 1);
+    if (x0 >= x1 || y0 >= y1) {
+      continue;
+    }
+
+    for (int iy = y0; iy < y1; ++iy) {
+      const float fy = ((float)iy - gy0f) + 0.5f;
+      uint8_t *frow = sdf_field + (size_t)(iy - union_y0) * (size_t)field_w;
+      for (int ix = x0; ix < x1; ++ix) {
+        const float fx = ((float)ix - gx0f) + 0.5f;
+        const uint8_t v = sample_gray8_bilinear_buf(g->pixels, g->width, g->height, fx, fy);
+        uint8_t *cell = &frow[ix - union_x0];
+        if (v > *cell) {
+          *cell = v;
+        }
+      }
+    }
+  }
+
+  // Pass 3: evaluate fill, outline, and glow once per non-zero pixel.
+  const Normal W = Normal_clamp(0.5f + (1.0f - t->effects.weight));
+  const Normal I = Normal_clamp(W + t->effects.outline_width);
+  const Normal O = Normal_clamp(W - t->effects.outline_width);
+  const bool has_outline = t->effects.outline_width > 0.0f && I > O;
+  const bool has_glow = t->effects.glow_radius > 0.0f;
+  const float inv255 = 1.0f / 255.0f;
+
+  RGBA fill = t->color;
+  RGBA stroke = t->effects.outline_color;
+  RGBA glow = t->effects.glow_color;
+
+  for (int iy = union_y0; iy < union_y1; ++iy) {
+    uint8_t *p = dst + (iy * row_stride) + (union_x0 * 4);
+    const uint8_t *frow = sdf_field + (size_t)(iy - union_y0) * (size_t)field_w;
+    for (int ix = 0; ix < field_w; ++ix) {
+      const uint8_t v = frow[ix];
+      if (v == 0) {
+        p += 4;
+        continue;
+      }
+
+      const float sample = (float)v * inv255;
+      const Normal a = sdf_coverage_smooth(sample, W, t->softness);
+      const Normal a2 = has_outline
+                            ? sdf_outline_slab(sample, I, O, t->effects.outline_smooth)
+                            : 0.0f;
+      const Normal a3 = has_glow
+                            ? sdf_glow_smooth(sample, I, t->effects.glow_radius)
+                            : 0.0f;
+      const Normal gl = step_difference(a3, MAX(a, a2));
+
+      fill.a = (uint8_t)(t->color.a * a);
+      stroke.a = (uint8_t)(t->effects.outline_color.a * a2);
+      glow.a = (uint8_t)(t->effects.glow_color.a * gl);
+
+      composite_rgba((RGBA *)p, &glow, (RGBA *)p);
+      composite_rgba((RGBA *)p, &fill, (RGBA *)p);
+      composite_rgba((RGBA *)p, &stroke, (RGBA *)p);
+
+      p += 4;
+    }
+  }
+
+  free(sdf_field);
   /* Rendering must not log once per frame in embedded applications. */
 }
 
@@ -1347,16 +1388,3 @@ void sdf_text_animate(sdf_text_t *t, const float time_sec) {
   t->y = t->y0 + t->dir_y * t->speed * tmp_sec;
 }
 
-
-/* Bilinear sample on grayscale glyph image at continuous coords (fx, fy),
- * where pixel centers are at integer+0.5. Returns normalized [0,1]. */
-static inline float sdf_sample_gray8_bilinear(const sdf_glyph_t *glyph,
-                                              float fx, float fy) {
-  if (!glyph->pixels || glyph->width <= 0 || glyph->height <= 0)
-    return 0.0f;
-
-  const float scale = 1.0f / 255.0f;
-  uint8_t v = sample_gray8_bilinear_buf(glyph->pixels, glyph->width,
-                                        glyph->height, fx, fy);
-  return (float)v * scale;
-}
