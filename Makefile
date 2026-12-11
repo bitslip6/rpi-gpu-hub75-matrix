@@ -479,6 +479,17 @@ test-compositor-sine: $(BUILDDIR)/test_compositor_sine
 	@echo "[RUN] $< (no GPIO access)"
 	$(Q)./$<
 
+# SDF text rendering regression test (no GPIO access).
+.PHONY: test-text-sdf
+$(BUILDDIR)/test_text_sdf: tests/unit/test_text_sdf.c $(LIB_NO_GPU) include/text_sdf.h include/functions.h
+	@echo "[CC ] $@"
+	$(Q)$(CC) $(CFLAGS) -UNDEBUG -L$(dir $(LIB_NO_GPU)) -Wl,-rpath,'$$ORIGIN:$$ORIGIN/../..' -o $@ $< \
+		-l$(LIB_BASENAME)$(VARIANT_SUFFIX) $(LDLIBS_COMMON) $(LDLIBS_PNG) $(LDLIBS_JPEG)
+
+test-text-sdf: $(BUILDDIR)/test_text_sdf
+	@echo "[RUN] $< (no GPIO access)"
+	$(Q)./$<
+
 # Pin-free RIO ownership tests: no display library, GPU/FFmpeg, or ARM-only flags.
 .PHONY: test-rio-scan
 RIO_SCAN_TEST_CFLAGS ?= $(STD_FLAGS) $(OPT_FLAGS) $(WARN_FLAGS) -pthread -Iinclude $(EXTRA_CFLAGS)

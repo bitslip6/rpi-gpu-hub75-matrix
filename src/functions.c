@@ -164,10 +164,15 @@ sdf_outline_slab(const Normal sample,
                  const Normal outer_edge, // outer limit (o0)
                  const Normal aa)         // small AA width
 {
+  const Normal o0 = Normal_clamp(outer_edge);
+  const Normal e1 = Normal_clamp(inner_edge);
+  if (o0 >= e1) {
+    return 0.0f;
+  }
   // Outer edge ramp up (0→1 from outer_edge to outer_edge+aa)
-  Normal outer = step_smooth(outer_edge, outer_edge + aa, sample);
+  Normal outer = step_smooth(o0, o0 + aa, sample);
   // Inner edge ramp down (1→0 from inner_edge-aa to inner_edge)
-  Normal inner = 1.0f - step_smooth(inner_edge - aa, inner_edge, sample);
+  Normal inner = 1.0f - step_smooth(e1 - aa, e1, sample);
   return Normal_clamp(outer * inner); // flat 1.0 in the middle band
 }
 

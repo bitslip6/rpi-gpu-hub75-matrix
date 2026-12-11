@@ -4,9 +4,11 @@ A high-refresh-rate **C library** and **typed Python package** (`hub75gpu`) for 
 
 Render **Shadertoy-compatible OpenGL ES shaders**, **FFmpeg video**, **crisp SDF text overlays**, **2D/3D graphics**, or **custom pixel buffers** (C arrays, NumPy, Pillow) at up to 3 parallel ports × 6 chained panels (`384×192`).
 
-| `shaders/cartoon.glsl` | `shaders/cyber.glsl` | `shaders/voronoi.glsl` (video) |
-| :---: | :---: | :---: |
-| ![Shader Demo 1](https://raw.githubusercontent.com/bitslip6/rpi-gpu-hub75-matrix/refs/heads/main/assets/shader_1.jpg) | ![Shader Demo 2](https://raw.githubusercontent.com/bitslip6/rpi-gpu-hub75-matrix/refs/heads/main/assets/shader_2.jpg) | [![Shader Demo Video](https://img.youtube.com/vi/1Jd2xxN-WbU/0.jpg)](https://www.youtube.com/watch?v=1Jd2xxN-WbU) |
+| `shaders/cartoon.glsl` | `shaders/skull.glsl` |
+| :---: | :---: |
+| ![Cartoon Shader Demo](assets/cartoon2.avif) | ![Skull Shader Demo](assets/skull2.avif) |
+| **`shaders/rainforest.glsl`** | **`shaders/voronoi.glsl` (video)** |
+| ![Rainforest Shader Demo](assets/rainforest2.avif) | [![Shader Demo Video](https://img.youtube.com/vi/1Jd2xxN-WbU/0.jpg)](https://www.youtube.com/watch?v=1Jd2xxN-WbU) |
 
 ---
 
