@@ -8,25 +8,15 @@ vec2 cloudrange = vec2(0.0, 10000.0);
 
 mat3 m = mat3(0.00, 1.60, 1.20, -1.60, 0.72, -0.96, -1.20, -0.96, 1.28);
 
-// hash function              
-float hash(float n)
-{
-    return fract(cos(n) * 114514.1919);
-}
-
-// 3d noise function
+// 1-tap hardware-filtered 3D value noise using packed (37, 17)-shifted LUT in iChannel0
 float noise(in vec3 x)
 {
     vec3 p = floor(x);
-    vec3 f = smoothstep(0.0, 1.0, fract(x));
-        
-    float n = p.x + p.y * 10.0 + p.z * 100.0;
-    
-    return mix(
-        mix(mix(hash(n + 0.0), hash(n + 1.0), f.x),
-            mix(hash(n + 10.0), hash(n + 11.0), f.x), f.y),
-        mix(mix(hash(n + 100.0), hash(n + 101.0), f.x),
-            mix(hash(n + 110.0), hash(n + 111.0), f.x), f.y), f.z);
+    vec3 f = fract(x);
+    f = f * f * (3.0 - 2.0 * f);
+    vec2 uv = (p.xy + vec2(37.0, 17.0) * p.z) + f.xy;
+    vec2 rg = textureLod(iChannel0, (uv + 0.5) * (1.0 / 256.0), 0.0).yx;
+    return mix(rg.x, rg.y, f.z);
 }
 
 // Fractional Brownian motion
@@ -72,6 +62,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord)
             vec3 localcolor = mix(vec3(1.1, 1.05, 1.0), vec3(0.3, 0.3, 0.2), alpha);
             alpha = (1.0 - sum.a) * alpha;
             sum += vec4(localcolor * alpha, alpha);
+            if (sum.a > 0.99) break;
         }
     }
     

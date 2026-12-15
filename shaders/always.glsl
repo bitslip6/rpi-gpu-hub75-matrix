@@ -44,9 +44,7 @@ vec2 line( vec2 p, vec2 a, vec2 b, vec2 wd )
 
 // .x = winding number
 // .y = distance
-vec2 bezier( vec2 p,
-             vec2 v0, vec2 v1, vec2 v2, vec2 v3,
-             vec2 wd, float bo )
+vec2 bezier( vec2 p, vec2 v0, vec2 v1, vec2 v2, vec2 v3, vec2 wd, float bo )
 {
     // skip segment if p not falling in its vertical bbox
     float ymi = min(min(v0.y,v1.y),min(v2.y,v3.y));

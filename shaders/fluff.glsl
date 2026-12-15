@@ -29,9 +29,9 @@ float noise( in vec3 x )
     vec3 f = fract(x);
     f = f*f*(3.0-2.0*f);
     
-#ifndef HIGH_QUALITY
+#if !HIGH_QUALITY
     vec2 uv = (p.xy+vec2(37.0,17.0)*p.z) + f.xy;
-    vec2 rg = textureLod( iChannel0, (uv+ 0.5)/256.0, 0.0 ).yx;
+    vec2 rg = textureLod( iChannel0, (uv + 0.5)*(1.0/256.0), 0.0 ).yx;
     return mix( rg.x, rg.y, f.z );
 #else
     ivec3 q = ivec3(p);
@@ -66,6 +66,7 @@ vec4 map( in vec3 p )
     f += 0.06250*noise( q ); q = q*2.02 - vec3(0.0,1.0,0.0)*iTime*0.12;
     f += 0.04000*noise( q ); q = q*2.00 - vec3(0.0,1.0,0.0)*iTime*0.12;
     float den = clamp( (-r.y-0.6 + 4.0*f)*1.2, 0.0, 1.0 );
+    if( den <= 0.001 ) return vec4( 0.0 );
     vec3 col = 1.2*mix( vec3(1.0,0.8,0.6), 0.9*vec3(0.3,0.2,0.35), den ) ;
     col += 0.05*sin(0.05*q);
     col *= 1.0 - 0.8*smoothstep(0.6,1.0,sin(0.7*q.x)*sin(0.7*q.y)*sin(0.7*q.z))*vec3(0.6,1.0,0.8);
@@ -110,9 +111,12 @@ void mainImage( out vec4 fragColor, in vec2 fragCoord )
         if( sum.a > 0.99 ) break;
         vec3 pos = ro + t*rd;
         vec4 col = map( pos );
-        col.a *= 0.5;
-        col.rgb = mix( bg, col.rgb, exp(-0.002*t*t*t) ) * col.a;
-        sum = sum + col*(1.0 - sum.a);
+        if( col.a > 0.0 )
+        {
+            col.a *= 0.5;
+            col.rgb = mix( bg, col.rgb, exp(-0.002*t*t*t) ) * col.a;
+            sum = sum + col*(1.0 - sum.a);
+        }
         t += 0.05;
     }
     
