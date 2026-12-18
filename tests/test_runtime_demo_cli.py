@@ -833,6 +833,103 @@ class RuntimeDemoCLI(unittest.TestCase):
             self.assertGreater(combo[halo], 0)
             self.assertEqual(high[:3], bytes((0, 0, 0)))
 
+    @unittest.skipUnless(os.environ.get("H75_TEST_GPU") == "1", "set H75_TEST_GPU=1 for EGL tests")
+    def test_shader_compile_loading_screen(self):
+        # Self-contained shader whose unrolled transcendental chain takes >0.3 s to
+        # compile with Mesa's disk cache disabled, reliably exercising both stages.
+        lines = [
+            "void mainImage(out vec4 c, in vec2 p) {",
+            "    vec4 v = vec4(p / iResolution.xy, iTime, 1.0);",
+        ]
+        for i in range(60):
+            lines.append(
+                f"    v = sin(v * 1.13 + float({i})) * cos(v.yzwx * 1.27) + fract(v.zwxy * 0.73);"
+            )
+        lines.extend(["    c = vec4(abs(v.rgb), 1.0);", "}"])
+
+        with tempfile.TemporaryDirectory() as td:
+            shader = Path(td) / "heavy.glsl"
+            shader.write_text("\n".join(lines) + "\n")
+
+            def run_pty(extra_args, width=80, height=20, no_color=False):
+                master, slave = pty.openpty()
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+                env = {**os.environ, "TERM": "xterm-256color",
+                       "MESA_SHADER_CACHE_DISABLE": "true",
+                       "NO_COLOR": "1" if no_color else ""}
+                process = subprocess.Popen(
+                    [*OFFSCREEN_CMD, "-W", "64", "-H", "64", "-i", str(shader),
+                     "-n", "2", "--warmup", "0", *extra_args],
+                    stdout=subprocess.PIPE, stderr=slave, text=True, env=env)
+                os.close(slave)
+                chunks = []
+
+                def read_terminal():
+                    while True:
+                        try:
+                            chunk = os.read(master, 65536)
+                        except OSError:
+                            break
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+
+                reader = threading.Thread(target=read_terminal, daemon=True)
+                reader.start()
+                try:
+                    stdout, _ = process.communicate(timeout=30)
+                    reader.join(timeout=2)
+                    self.assertFalse(reader.is_alive())
+                    screen = b"".join(chunks).decode("utf-8", errors="strict")
+                    return process.returncode, stdout, screen
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+                    reader.join(timeout=2)
+                    os.close(master)
+
+            # 1. Verbose PTY: full-screen UTF-8 animated compiling screen, no 0.0 FPS dead screen.
+            rc, out, screen = run_pty(["-v"], width=80, height=20, no_color=False)
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(json.loads(out)["frames"], 2)
+            self.assertIn("COMPILING", screen)
+            self.assertIn("Compiling shader...", screen)
+            self.assertTrue(any(ch in screen for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"))
+            self.assertIn("░", screen)
+            self.assertIn("█", screen)
+            self.assertTrue(screen.endswith("\x1b[?25h\x1b[?1049l"))
+            self.assertNotIn("Content FPS     0.0", screen)
+
+            # 2. Narrow PTY + NO_COLOR: respects width/height, valid UTF-8 clipping, no SGR colors.
+            rc, out, screen = run_pty(["-v"], width=40, height=8, no_color=True)
+            self.assertEqual(rc, 0)
+            self.assertNotRegex(screen, r"\x1b\[[0-9;]*m")
+            self.assertIn("Compiling shader...", screen)
+            for snapshot in screen.split("\x1b[H")[1:]:
+                plain = re.sub(r"\x1b\[[?0-9;]*[A-Za-z]", "", snapshot)
+                self.assertTrue(all(len(row) < 40 for row in plain.splitlines()))
+                self.assertLessEqual(len(plain.splitlines()), 7)
+
+            # 3. Non-verbose PTY: inline animated spinner cleared cleanly once rendering starts.
+            rc, out, screen = run_pty([], width=80, height=20, no_color=False)
+            self.assertEqual(rc, 0)
+            self.assertGreaterEqual(json.loads(out)["frames"], 2)
+            self.assertIn("Compiling shader...", screen)
+            self.assertTrue(any(ch in screen for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"))
+            self.assertTrue(screen.endswith("\r\x1b[2K\x1b[?25h"))
+
+            # 4. Redirected stderr verbose: single plain-text notice, no 0.0 FPS spam, clean JSON stdout.
+            env = {**os.environ, "MESA_SHADER_CACHE_DISABLE": "true"}
+            res = subprocess.run(
+                [*OFFSCREEN_CMD, "-W", "64", "-H", "64", "-i", str(shader),
+                 "-n", "2", "--warmup", "0", "-v"],
+                capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertGreaterEqual(json.loads(res.stdout)["frames"], 2)
+            self.assertTrue(res.stderr.startswith(f"Compiling shader: {shader}..."))
+            self.assertNotIn("Content FPS     0.0", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
