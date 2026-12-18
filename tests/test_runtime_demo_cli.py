@@ -850,15 +850,19 @@ class RuntimeDemoCLI(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             shader = Path(td) / "heavy.glsl"
             shader.write_text("\n".join(lines) + "\n")
+            wide_shader = Path(td) / ("水" * 20 + ".glsl")
+            wide_shader.write_text("\n".join(lines) + "\n")
 
-            def run_pty(extra_args, width=80, height=20, no_color=False):
+            def run_pty(extra_args, width=80, height=20, no_color=False,
+                        target=shader, extra_env=None):
                 master, slave = pty.openpty()
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
                 env = {**os.environ, "TERM": "xterm-256color",
                        "MESA_SHADER_CACHE_DISABLE": "true",
-                       "NO_COLOR": "1" if no_color else ""}
+                       "NO_COLOR": "1" if no_color else "",
+                       **(extra_env or {})}
                 process = subprocess.Popen(
-                    [*OFFSCREEN_CMD, "-W", "64", "-H", "64", "-i", str(shader),
+                    [*OFFSCREEN_CMD, "-W", "64", "-H", "64", "-i", str(target),
                      "-n", "2", "--warmup", "0", *extra_args],
                     stdout=subprocess.PIPE, stderr=slave, text=True, env=env)
                 os.close(slave)
@@ -889,6 +893,15 @@ class RuntimeDemoCLI(unittest.TestCase):
                     reader.join(timeout=2)
                     os.close(master)
 
+            def display_width(text):
+                import unicodedata
+                total = 0
+                for ch in text:
+                    if unicodedata.combining(ch):
+                        continue
+                    total += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+                return total
+
             # 1. Verbose PTY: full-screen UTF-8 animated compiling screen, no 0.0 FPS dead screen.
             rc, out, screen = run_pty(["-v"], width=80, height=20, no_color=False)
             self.assertEqual(rc, 0)
@@ -901,18 +914,19 @@ class RuntimeDemoCLI(unittest.TestCase):
             self.assertTrue(screen.endswith("\x1b[?25h\x1b[?1049l"))
             self.assertNotIn("Content FPS     0.0", screen)
 
-            # 2. Narrow PTY + NO_COLOR: respects width/height, valid UTF-8 clipping, no SGR colors.
-            rc, out, screen = run_pty(["-v"], width=40, height=8, no_color=True)
+            # 2. Narrow PTY + NO_COLOR + CJK filename: respects display-cell width/height, valid UTF-8, no SGR colors.
+            rc, out, screen = run_pty(["-v"], width=40, height=8, no_color=True, target=wide_shader)
             self.assertEqual(rc, 0)
             self.assertNotRegex(screen, r"\x1b\[[0-9;]*m")
             self.assertIn("Compiling shader...", screen)
             for snapshot in screen.split("\x1b[H")[1:]:
                 plain = re.sub(r"\x1b\[[?0-9;]*[A-Za-z]", "", snapshot)
-                self.assertTrue(all(len(row) < 40 for row in plain.splitlines()))
+                self.assertTrue(all(display_width(row) < 40 for row in plain.splitlines()))
                 self.assertLessEqual(len(plain.splitlines()), 7)
 
-            # 3. Non-verbose PTY: inline animated spinner cleared cleanly once rendering starts.
-            rc, out, screen = run_pty([], width=80, height=20, no_color=False)
+            # 3. Non-verbose PTY: inline animated spinner shown deterministically and cleared cleanly.
+            rc, out, screen = run_pty([], width=80, height=20, no_color=False,
+                                      extra_env={"H75_COMPILE_INLINE_DELAY_MS": "0"})
             self.assertEqual(rc, 0)
             self.assertGreaterEqual(json.loads(out)["frames"], 2)
             self.assertIn("Compiling shader...", screen)

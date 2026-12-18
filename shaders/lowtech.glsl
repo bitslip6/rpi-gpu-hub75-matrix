@@ -20,8 +20,9 @@ void mainImage(out vec4 o, in vec2 u) {
     float t,s,i,d,e;
     vec3  c,r = iResolution;
 
+    o = vec4(0.0, 0.0, 0.0, 1.0);
     u = ( u - r.xy/2. ) / r.y;            // scaled coords
-    if (abs(u.y) > .375) { o*= i; return;}// cinema bars
+    if (abs(u.y) > .375) return;          // cinema bars
     
     
     vec3  p = P(T),                       // setup ray origin, direction, and look-at

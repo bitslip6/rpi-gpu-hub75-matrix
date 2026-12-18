@@ -1,29 +1,10 @@
-// Copyright (c) 2016 Inigo Quilez. All Rights Reserved.
 // https://www.youtube.com/@InigoQuilez
 // https://iquilezles.org
-// You cannot host, redistribute, modify or sell this shader.
-// You cannot use this shader to train AI models without prior written permission.
-// You can reference this shader in educational materials as a direct link.
-
-
-// A rainforest landscape.
-//
 // Tutorial on Youtube : https://www.youtube.com/watch?v=BFld4EBO2RE
 // Tutorial on Bilibili: https://www.bilibili.com/video/BV1Da4y1q78H
-//
 // Buy a metal or paper print: https://www.redbubble.com/shop/ap/39843511
-//
-// Normals are analytical (true derivatives) for the terrain and for the
-// clouds, including the noise, the fbm and the smoothsteps.
-//
-// Lighting and art composed for this shot/camera. The trees are really
-// ellipsoids with noise, but they kind of do the job in distance and low
-// image resolutions Also I used some basic reprojection technique to 
-// smooth out the render.
-//
-// See here for more info: 
-//  https://iquilezles.org/articles/fbm
-//  https://iquilezles.org/articles/morenoise
+// https://iquilezles.org/articles/fbm
+// https://iquilezles.org/articles/morenoise
 
 
 /*

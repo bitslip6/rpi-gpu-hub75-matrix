@@ -72,22 +72,66 @@ static runtime_demo_value runtime_demo_fixed(const char *format, ...) {
     return value;
 }
 
-/* Return the byte prefix of s containing at most max_cols UTF-8 code points,
- * never splitting a multi-byte sequence. */
+/* Display-cell width of a Unicode code point (0 combining/control, 2 wide, 1 narrow). */
+static size_t runtime_demo_cp_width(uint32_t cp) {
+    if (cp < 0x20u || (cp >= 0x7Fu && cp < 0xA0u)) return 0;
+    if (cp == 0x00ADu || cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du ||
+        cp == 0x2060u || cp == 0xFEFFu ||
+        (cp >= 0x0300u && cp <= 0x036Fu) || (cp >= 0x1AB0u && cp <= 0x1AFFu) ||
+        (cp >= 0x1DC0u && cp <= 0x1DFFu) || (cp >= 0x20D0u && cp <= 0x20FFu) ||
+        (cp >= 0xFE00u && cp <= 0xFE0Fu) || (cp >= 0xFE20u && cp <= 0xFE2Fu) ||
+        (cp >= 0xE0100u && cp <= 0xE01EFu))
+        return 0;
+    if (cp >= 0x1100u && (
+        cp <= 0x115Fu || cp == 0x2329u || cp == 0x232Au ||
+        (cp >= 0x2E80u && cp <= 0xA4CFu && cp != 0x303Fu) ||
+        (cp >= 0xAC00u && cp <= 0xD7A3u) || (cp >= 0xF900u && cp <= 0xFAFFu) ||
+        (cp >= 0xFE10u && cp <= 0xFE19u) || (cp >= 0xFE30u && cp <= 0xFE6Fu) ||
+        (cp >= 0xFF00u && cp <= 0xFF60u) || (cp >= 0xFFE0u && cp <= 0xFFE6u) ||
+        (cp >= 0x1F300u && cp <= 0x1FAFFu) ||
+        (cp >= 0x20000u && cp <= 0x2FFFDu) || (cp >= 0x30000u && cp <= 0x3FFFDu)))
+        return 2;
+    return 1;
+}
+
+/* Return the byte prefix of s fitting within max_cols terminal display cells,
+ * stopping before any incomplete or invalid UTF-8 sequence. */
 static size_t runtime_demo_utf8_clip(const char *s, size_t max_cols) {
+    if (max_cols == 0) return 0;
     size_t bytes = 0, cols = 0;
     while (s[bytes]) {
-        if (cols >= max_cols) break;
         unsigned char c = (unsigned char)s[bytes];
-        size_t char_len = 1;
-        if ((c & 0xE0u) == 0xC0u) char_len = 2;
-        else if ((c & 0xF0u) == 0xE0u) char_len = 3;
-        else if ((c & 0xF8u) == 0xF0u) char_len = 4;
+        size_t char_len;
+        uint32_t cp;
+        if (c < 0x80u) {
+            char_len = 1;
+            cp = c;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            char_len = 2;
+            cp = c & 0x1Fu;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            char_len = 3;
+            cp = c & 0x0Fu;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            char_len = 4;
+            cp = c & 0x07u;
+        } else {
+            break;
+        }
         size_t avail = 1;
-        while (avail < char_len && (((unsigned char)s[bytes + avail]) & 0xC0u) == 0x80u)
+        while (avail < char_len && (((unsigned char)s[bytes + avail]) & 0xC0u) == 0x80u) {
+            cp = (cp << 6) | ((unsigned char)s[bytes + avail] & 0x3Fu);
             ++avail;
-        bytes += avail;
-        ++cols;
+        }
+        if (avail < char_len) break;
+        if ((char_len == 2 && cp < 0x80u) ||
+            (char_len == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) ||
+            (char_len == 4 && (cp < 0x10000u || cp > 0x10FFFFu)))
+            break;
+        size_t width = runtime_demo_cp_width(cp);
+        if (width > 0 && cols + width > max_cols) break;
+        bytes += char_len;
+        cols += width;
     }
     return bytes;
 }
@@ -351,7 +395,7 @@ static void runtime_demo_dashboard_end(runtime_demo_dashboard *d) {
 
 typedef struct {
     bool active, shown, terminal, color, verbose, cursor_hidden;
-    uint64_t started_ns, last_draw_ns;
+    uint64_t started_ns, last_draw_ns, inline_delay_ns;
     unsigned frame;
     const char *shader;
 } runtime_demo_compile_ui;
@@ -389,6 +433,14 @@ static void runtime_demo_compile_begin(runtime_demo_compile_ui *ui,
     ui->verbose = d->enabled;
     ui->shader = shader;
     ui->started_ns = runtime_demo_ns();
+    ui->inline_delay_ns = RUNTIME_DEMO_COMPILE_INLINE_DELAY_NS;
+    const char *delay_env = getenv("H75_COMPILE_INLINE_DELAY_MS");
+    if (delay_env && delay_env[0]) {
+        char *end = NULL;
+        unsigned long long ms = strtoull(delay_env, &end, 10);
+        if (end && *end == '\0' && ms <= 60000ULL)
+            ui->inline_delay_ns = (uint64_t)ms * UINT64_C(1000000);
+    }
     if (d->enabled) {
         ui->terminal = d->terminal;
         ui->color = d->color;
@@ -456,7 +508,7 @@ static void runtime_demo_compile_tick(runtime_demo_compile_ui *ui, runtime_demo_
         return;
     }
     if (!ui->terminal) return;
-    if (!force && !ui->shown && (now - ui->started_ns) < RUNTIME_DEMO_COMPILE_INLINE_DELAY_NS)
+    if (!force && !ui->shown && (now - ui->started_ns) < ui->inline_delay_ns)
         return;
     unsigned cols = 80;
     struct winsize size;
@@ -1438,16 +1490,18 @@ static int hub75_runtime_demo(int argc, char **argv) {
             if (compile_ui.active) {
                 uint64_t ready_deadline = runtime_demo_ns() +
                     (uint64_t)RUNTIME_DEMO_COMPILE_TIMEOUT_MS * UINT64_C(1000000);
-                if (deadline < ready_deadline) ready_deadline = deadline;
                 for (;;) {
                     runtime_demo_compile_tick(&compile_ui, &dashboard, &c, false, false);
                     s = h75_runtime_content_ready(r, 40, &e);
                     if (s != H75_TIMEOUT)
                         break;
-                    if (runtime_demo_stop || runtime_demo_ns() >= ready_deadline) {
-                        if (runtime_demo_stop) s = H75_OK;
+                    uint64_t now = runtime_demo_ns();
+                    if (runtime_demo_stop || now >= deadline) {
+                        s = H75_OK;
                         break;
                     }
+                    if (now >= ready_deadline)
+                        break;
                 }
             } else {
                 s = h75_runtime_content_ready(r, 10000, &e);
@@ -1469,10 +1523,6 @@ static int hub75_runtime_demo(int argc, char **argv) {
             if (compile_ui.active) {
                 if (stats.submitted > 0 || stats.consumed > 0) {
                     runtime_demo_compile_finish(&compile_ui, &dashboard, r, true);
-                    if (warmed) {
-                        start = runtime_demo_ns();
-                        cpu_start = runtime_demo_cpu_ns();
-                    }
                 } else {
                     runtime_demo_compile_tick(&compile_ui, &dashboard, &c, stats.ready, false);
                 }

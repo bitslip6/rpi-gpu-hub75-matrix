@@ -341,7 +341,7 @@ float heightMapTracing(vec3 ori, vec3 dir, out vec3 p) {
     
     // bteitler: A positive height relative to the ocean surface (in Y direction) at a really far distance means
     // this pixel is pure sky.  Quit early and return the far distance constant.
-    if(hx > 0.0) return tx;   
+    if(hx > 0.0) { p = ori + dir * tx; return tx; }
 
     // bteitler: hm starts out as the height of the camera position relative to ocean.
     float hm = map(ori + dir * tm); 
