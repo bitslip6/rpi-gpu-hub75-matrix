@@ -29,12 +29,17 @@ Render **Shadertoy-compatible OpenGL ES shaders**, **FFmpeg video**, **crisp SDF
 
 ## Features
 
-- **Raspberry Pi 5 RP1/RIO Hardware Scanner:** Atomic GPIO output with 11-bit **weighted Binary Code Modulation (BCM)**, CIE L\* perceptual color curves, optional **RP1 PIO DMA hardware OE timing** (`--pio-oe`), and flicker-free **camera recording mode** (`--camera-mode`).
+- **Raspberry Pi 5 RP1/RIO Hardware Scanner:** Atomic GPIO output with 11-bit **weighted Binary Code Modulation (BCM)**, CIE L\* perceptual color curves, optional **RP1 PIO DMA hardware OE timing** (`--pio-oe`), and flicker-free **camera recording mode** (`--camera-mode`)Fas.
 - **GPU Shader Engine (OpenGL ES 3.1):** Runs Shadertoy-style GLSL fragment shaders directly on the V3D GPU with 10-bit (`RGB10A2`) internal color, optional **FXAA** anti-aliasing, **GPU bloom**, and up to 4 texture channels (`iChannel0`–`iChannel3`).
+- **10 Bit RGB Shader:** uses RGBA 10/10/10/2 bits for GPU buffers which deliver amazingly clear gradients in 32BPP.
+- **FXAA Antialiasing:** Fast approximate anti-aliasing for reducing jagged edges on shader ouptuts.
+- **Compositor:** Read floatpoint compositor allows layering effects with smooth transitions.
+- **PIO OE:** Uses thet programmable IO (PIO) on the pi5 for the output enable pin allowing for CPU driven RIO at 20Mhz while delivering rock solid visuals
+- **Bloom Filter:** Supports configurable bloom filter for improved visual output quality
 - **Hardware-Friendly Video Playback:** Local video playback via **FFmpeg** (`.mp4`, `.mkv`, `.mov`, etc.) with aspect-ratio preservation and optional real-time **video post-processing shaders** (such as CRT scanlines).
 - **SDF Text Overlays:** Crisp, anti-aliased Signed Distance Field text with custom colors, outlines, scrolling, sine-wave animation, and live stdin streaming — composited over shaders, video, or CPU frames.
 - **C & Python APIs:** Modern C runtime API (`include/hub75_runtime.h`, ABI 8) and thin, typed Python bindings (`hub75gpu`) where C handles frame pacing, BCM encoding, and GPIO while Python describes content.
-- **Offscreen Development:** Run every CLI, example, and test with `--offscreen` on any Linux machine (x86_64 or ARM64) without panels or GPIO, and dump frames to PNG (`--dump-png`).
+- **Offscreen Development:** Run every CLI, example, and test with `--offscreen` on any Linux machine (x86_64 or ARM64) without panels or GPIO, and dump frames to PNG (`--dump-png`). (useful for agent work)
 
 ---
 

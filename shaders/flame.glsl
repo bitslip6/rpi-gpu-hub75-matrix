@@ -2,14 +2,16 @@
 // Created by anatole duprat - XT95/2013
 // License Creative Commons Attribution-NonCommercial-ShareAlike 3.0 Unported License.
 
-float noise(vec3 p) //Thx to Las^Mercury
+// 1-tap hardware-filtered 3D value noise using packed (37, 17)-shifted LUT in iChannel0
+// Scaled by 2.45 around 0.5 to match the variance (std ~0.707) of the original sin(cos(a)*a) noise.
+float noise(vec3 p)
 {
 	vec3 i = floor(p);
-	vec4 a = dot(i, vec3(1., 57., 21.)) + vec4(0., 57., 21., 78.);
-	vec3 f = cos((p-i)*acos(-1.))*(-.5)+.5;
-	a = mix(sin(cos(a)*a),sin(cos(1.+a)*(1.+a)), f.x);
-	a.xy = mix(a.xz, a.yw, f.y);
-	return mix(a.x, a.y, f.z);
+	vec3 f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	vec2 uv = (i.xy + vec2(37.0, 17.0) * i.z) + f.xy;
+	vec2 rg = textureLod(iChannel0, (uv + 0.5) * (1.0 / 256.0), 0.0).yx;
+	return (mix(rg.x, rg.y, f.z) - 0.5) * 2.45;
 }
 
 float sphere(vec3 p, vec4 spr)
