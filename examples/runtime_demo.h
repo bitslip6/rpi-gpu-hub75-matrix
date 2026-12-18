@@ -72,6 +72,26 @@ static runtime_demo_value runtime_demo_fixed(const char *format, ...) {
     return value;
 }
 
+/* Return the byte prefix of s containing at most max_cols UTF-8 code points,
+ * never splitting a multi-byte sequence. */
+static size_t runtime_demo_utf8_clip(const char *s, size_t max_cols) {
+    size_t bytes = 0, cols = 0;
+    while (s[bytes]) {
+        if (cols >= max_cols) break;
+        unsigned char c = (unsigned char)s[bytes];
+        size_t char_len = 1;
+        if ((c & 0xE0u) == 0xC0u) char_len = 2;
+        else if ((c & 0xF0u) == 0xE0u) char_len = 3;
+        else if ((c & 0xF8u) == 0xF0u) char_len = 4;
+        size_t avail = 1;
+        while (avail < char_len && (((unsigned char)s[bytes + avail]) & 0xC0u) == 0x80u)
+            ++avail;
+        bytes += avail;
+        ++cols;
+    }
+    return bytes;
+}
+
 static void runtime_demo_dashboard_render(runtime_demo_dashboard *d, runtime_demo_style style,
                                           char *line, const runtime_demo_span *spans, unsigned count) {
     /* Source paths must never inject terminal controls or break snapshot rows. */
@@ -86,10 +106,11 @@ static void runtime_demo_dashboard_render(runtime_demo_dashboard *d, runtime_dem
         "\033[0;37m", "\033[0;1;36m", "\033[0;1;32m", "\033[0;36m", "\033[0;2m",
         "\033[0;1;33m", "\033[0;1;31m"
     };
-    /* Clip visible text, not ANSI bytes; never split a color escape sequence.
-     * Restore label style after each value, including bold/dim attributes. */
-    size_t visible = strlen(line), offset = 0;
-    if (visible >= d->columns) visible = d->columns - 1;
+    /* Clip visible text by UTF-8 codepoints, not raw bytes; never split an
+     * ANSI escape sequence or a multi-byte UTF-8 character. Restore label
+     * style after each value, including bold/dim attributes. */
+    size_t max_cols = d->columns > 1 ? (size_t)(d->columns - 1) : 0;
+    size_t visible = runtime_demo_utf8_clip(line, max_cols), offset = 0;
     fputs("\033[2K", stderr);
     if (d->color) fputs(labels[style], stderr);
     for (unsigned i = 0; i < count && spans[i].start < visible; ++i) {
@@ -322,6 +343,177 @@ static void runtime_demo_dashboard_end(runtime_demo_dashboard *d) {
         d->terminal = false;
     }
     d->enabled = false;
+}
+
+#define RUNTIME_DEMO_COMPILE_FRAME_NS UINT64_C(80000000)
+#define RUNTIME_DEMO_COMPILE_INLINE_DELAY_NS UINT64_C(150000000)
+#define RUNTIME_DEMO_COMPILE_TIMEOUT_MS 120000
+
+typedef struct {
+    bool active, shown, terminal, color, verbose, cursor_hidden;
+    uint64_t started_ns, last_draw_ns;
+    unsigned frame;
+    const char *shader;
+} runtime_demo_compile_ui;
+
+static void runtime_demo_compile_bar(char *out, size_t size, unsigned frame) {
+    static const unsigned width = 24u, wave = 6u;
+    const unsigned span = width - wave;
+    const unsigned step = frame % (span * 2u);
+    const unsigned pos = step <= span ? step : span * 2u - step;
+    size_t n = 0;
+    if (n + 1 < size) out[n++] = '[';
+    for (unsigned i = 0; i < width; ++i) {
+        const char *glyph = "\xe2\x96\x91"; /* ░ */
+        if (i >= pos && i < pos + wave) {
+            unsigned d = i - pos;
+            if (d == 0 || d == wave - 1) glyph = "\xe2\x96\x92";      /* ▒ */
+            else if (d == 1 || d == wave - 2) glyph = "\xe2\x96\x93"; /* ▓ */
+            else glyph = "\xe2\x96\x88";                              /* █ */
+        }
+        size_t glen = strlen(glyph);
+        if (n + glen + 2 >= size) break;
+        memcpy(out + n, glyph, glen);
+        n += glen;
+    }
+    if (n + 1 < size) out[n++] = ']';
+    out[n] = '\0';
+}
+
+static void runtime_demo_compile_begin(runtime_demo_compile_ui *ui,
+                                       const runtime_demo_dashboard *d,
+                                       const char *shader) {
+    *ui = (runtime_demo_compile_ui){0};
+    if (!shader || !shader[0]) return;
+    ui->active = true;
+    ui->verbose = d->enabled;
+    ui->shader = shader;
+    ui->started_ns = runtime_demo_ns();
+    if (d->enabled) {
+        ui->terminal = d->terminal;
+        ui->color = d->color;
+    } else {
+        const char *term = getenv("TERM");
+        ui->terminal = isatty(STDERR_FILENO) && term && strcmp(term, "dumb");
+        const char *no_color = getenv("NO_COLOR");
+        ui->color = ui->terminal && !(no_color && *no_color);
+    }
+}
+
+static void runtime_demo_compile_tick(runtime_demo_compile_ui *ui, runtime_demo_dashboard *d,
+                                      const h75_config *c, bool ready, bool force) {
+    if (!ui->active) return;
+    uint64_t now = runtime_demo_ns();
+    if (!force && ui->shown && (now - ui->last_draw_ns) < RUNTIME_DEMO_COMPILE_FRAME_NS) return;
+    static const char *const spinner[] = {
+        "\xe2\xa0\x8b", "\xe2\xa0\x99", "\xe2\xa0\xb9", "\xe2\xa0\xb8", "\xe2\xa0\xbc",
+        "\xe2\xa0\xb4", "\xe2\xa0\xa6", "\xe2\xa0\xa7", "\xe2\xa0\x87", "\xe2\xa0\x8f"
+    };
+    const char *spin = spinner[ui->frame % (unsigned)(sizeof(spinner) / sizeof(spinner[0]))];
+    const double elapsed_s = (double)(now - ui->started_ns) / 1e9;
+    const char *stage = ready ? "Optimizing GPU pipeline (first frame)"
+                              : "Compiling GLSL & linking program";
+    if (ui->verbose) {
+        if (!d->terminal) {
+            if (ui->shown) return;
+            fprintf(stderr, "Compiling shader: %s...\n", ui->shader);
+            fflush(stderr);
+            ui->shown = true;
+            ui->last_draw_ns = now;
+            return;
+        }
+        struct winsize size;
+        if (!ioctl(STDERR_FILENO, TIOCGWINSZ, &size) && size.ws_col && size.ws_row) {
+            d->columns = size.ws_col;
+            d->rows = size.ws_row;
+        }
+        char bar[96];
+        runtime_demo_compile_bar(bar, sizeof(bar), ui->frame);
+        d->row = 0;
+        fputs("\033[H", stderr);
+        runtime_demo_dashboard_line(d, RUNTIME_STYLE_TITLE,
+            "HUB75  /  LIVE RUNTIME                              Ctrl+C to stop");
+        RUNTIME_FIELDS(d, RUNTIME_STYLE_WARNING, "{}  |  elapsed {} s",
+            runtime_demo_fixed("COMPILING"),
+            runtime_demo_fixed("%.1f", elapsed_s));
+        runtime_demo_dashboard_line(d, RUNTIME_STYLE_NORMAL, "");
+        runtime_demo_dashboard_line(d, RUNTIME_STYLE_TITLE, "  %s  Compiling shader...", spin);
+        runtime_demo_dashboard_line(d, RUNTIME_STYLE_ACCENT, "  %s", bar);
+        runtime_demo_dashboard_line(d, RUNTIME_STYLE_NORMAL, "");
+        RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Stage:  {}",
+            runtime_demo_fixed("%s", stage));
+        RUNTIME_FIELDS(d, RUNTIME_STYLE_NORMAL, "Shader: {}",
+            runtime_demo_fixed("%.400s", ui->shader));
+        RUNTIME_FIELDS(d, RUNTIME_STYLE_MUTED, "Canvas: {}  |  target {} fps  |  {}",
+            runtime_demo_fixed("%ux%u", c->width, c->height),
+            runtime_demo_fixed("%u", c->fps),
+            runtime_demo_fixed("%s", c->offscreen ? "offscreen" : "GPIO"));
+        fputs("\033[J", stderr);
+        fflush(stderr);
+        ui->shown = true;
+        ui->last_draw_ns = now;
+        ui->frame++;
+        return;
+    }
+    if (!ui->terminal) return;
+    if (!force && !ui->shown && (now - ui->started_ns) < RUNTIME_DEMO_COMPILE_INLINE_DELAY_NS)
+        return;
+    unsigned cols = 80;
+    struct winsize size;
+    if (!ioctl(STDERR_FILENO, TIOCGWINSZ, &size) && size.ws_col)
+        cols = size.ws_col;
+    char bar[96], clean[256], line[512];
+    runtime_demo_compile_bar(bar, sizeof(bar), ui->frame);
+    snprintf(clean, sizeof(clean), "%s", ui->shader);
+    for (char *p = clean; *p; ++p)
+        if ((unsigned char)*p < 32 || (unsigned char)*p == 127) *p = '?';
+    snprintf(line, sizeof(line), "%s Compiling shader... %s (%.1fs) %s",
+             spin, bar, elapsed_s, clean);
+    size_t max_cols = cols > 1 ? (size_t)(cols - 1) : 0;
+    size_t bytes = runtime_demo_utf8_clip(line, max_cols);
+    if (!ui->cursor_hidden) {
+        fputs("\033[?25l", stderr);
+        ui->cursor_hidden = true;
+    }
+    fputs("\r\033[2K", stderr);
+    if (ui->color) fputs("\033[0;1;36m", stderr);
+    fwrite(line, 1, bytes, stderr);
+    if (ui->color) fputs("\033[0m", stderr);
+    fflush(stderr);
+    ui->shown = true;
+    ui->last_draw_ns = now;
+    ui->frame++;
+}
+
+static void runtime_demo_compile_finish(runtime_demo_compile_ui *ui, runtime_demo_dashboard *d,
+                                        h75_runtime *r, bool succeeded) {
+    if (!ui->active) return;
+    const uint64_t now = runtime_demo_ns();
+    const double elapsed_s = (double)(now - ui->started_ns) / 1e9;
+    if (!ui->verbose && ui->terminal && ui->shown) {
+        fputs("\r\033[2K", stderr);
+        if (ui->cursor_hidden) {
+            fputs("\033[?25h", stderr);
+            ui->cursor_hidden = false;
+        }
+        fflush(stderr);
+    } else if (ui->verbose && succeeded && r) {
+        d->previous_ns = now;
+        d->previous_cpu = runtime_demo_cpu_ns();
+        h75_runtime_stats(r, &d->previous);
+        d->cpu_window = (runtime_demo_cpu_window){0};
+        if (d->terminal) {
+            d->row = 0;
+            fputs("\033[H", stderr);
+            runtime_demo_dashboard_line(d, RUNTIME_STYLE_TITLE,
+                "HUB75  /  LIVE RUNTIME                              Ctrl+C to stop");
+            runtime_demo_dashboard_line(d, RUNTIME_STYLE_GOOD,
+                "Shader compiled in %.1f s -- collecting first 0.5 s sample...", elapsed_s);
+            fputs("\033[J", stderr);
+            fflush(stderr);
+        }
+    }
+    ui->active = false;
 }
 
 #undef RUNTIME_FIELDS
@@ -1111,6 +1303,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
     uint64_t *samples = NULL;
     unsigned measured = 0;
     runtime_demo_dashboard dashboard = {0};
+    runtime_demo_compile_ui compile_ui = {0};
     const char *source = media ? media : scene ? "CPU scene" : upload ? "RGBA upload" :
                          text_options.enabled && !lines_set && !demo_set ? text_options.font : "CPU drawlist";
     h75_status s = h75_runtime_create(&c, &r, &e);
@@ -1225,8 +1418,12 @@ static int hub75_runtime_demo(int argc, char **argv) {
     uint64_t start = runtime_demo_ns(), cpu_start = runtime_demo_cpu_ns();
     uint64_t deadline = seconds < 0 ? UINT64_MAX : start + (uint64_t)seconds * 1000000000u;
     h75_stats before = {0}, after = {0};
+    const char *shader_path = video_shader ? video_shader : (media && !video ? media : NULL);
     runtime_demo_dashboard_begin(&dashboard, verbose, r);
     if (media || retained) {
+        runtime_demo_compile_begin(&compile_ui, &dashboard, shader_path);
+        if (compile_ui.active && verbose)
+            runtime_demo_compile_tick(&compile_ui, &dashboard, &c, false, true);
         if (video_shader)
             s = h75_runtime_play_video_shader_ex(r, media, video_shader, loop, speed, shader_fxaa,
                                                  shader_bloom, bloom_threshold, overlay, &e);
@@ -1237,8 +1434,25 @@ static int hub75_runtime_demo(int argc, char **argv) {
             s = h75_runtime_play_file(r, media, video, loop, speed, overlay, &e);
         else
             s = h75_runtime_play(r, list, &e);
-        if (!s)
-            s = h75_runtime_content_ready(r, 10000, &e);
+        if (!s) {
+            if (compile_ui.active) {
+                uint64_t ready_deadline = runtime_demo_ns() +
+                    (uint64_t)RUNTIME_DEMO_COMPILE_TIMEOUT_MS * UINT64_C(1000000);
+                if (deadline < ready_deadline) ready_deadline = deadline;
+                for (;;) {
+                    runtime_demo_compile_tick(&compile_ui, &dashboard, &c, false, false);
+                    s = h75_runtime_content_ready(r, 40, &e);
+                    if (s != H75_TIMEOUT)
+                        break;
+                    if (runtime_demo_stop || runtime_demo_ns() >= ready_deadline) {
+                        if (runtime_demo_stop) s = H75_OK;
+                        break;
+                    }
+                }
+            } else {
+                s = h75_runtime_content_ready(r, 10000, &e);
+            }
+        }
         bool warmed = warmup == 0;
         if (warmed) {
             h75_runtime_stats(r, &before);
@@ -1250,9 +1464,21 @@ static int hub75_runtime_demo(int argc, char **argv) {
                 s = runtime_text_poll(&text_input, text_resource, &e);
                 if (s) break;
             }
-            runtime_demo_dashboard_update(&dashboard, r, &c, source, speed, false);
             h75_stats stats;
             h75_runtime_stats(r, &stats);
+            if (compile_ui.active) {
+                if (stats.submitted > 0 || stats.consumed > 0) {
+                    runtime_demo_compile_finish(&compile_ui, &dashboard, r, true);
+                    if (warmed) {
+                        start = runtime_demo_ns();
+                        cpu_start = runtime_demo_cpu_ns();
+                    }
+                } else {
+                    runtime_demo_compile_tick(&compile_ui, &dashboard, &c, stats.ready, false);
+                }
+            } else {
+                runtime_demo_dashboard_update(&dashboard, r, &c, source, speed, false);
+            }
             if (!warmed && stats.consumed >= warmup) {
                 before = stats;
                 start = runtime_demo_ns();
@@ -1305,7 +1531,9 @@ static int hub75_runtime_demo(int argc, char **argv) {
         s = h75_runtime_flush(r, 5000, &e);
     uint64_t elapsed = runtime_demo_ns() - start, cpu_elapsed = runtime_demo_cpu_ns() - cpu_start;
     h75_runtime_stats(r, &after);
-    runtime_demo_dashboard_update(&dashboard, r, &c, source, speed, true);
+    if (!compile_ui.active)
+        runtime_demo_dashboard_update(&dashboard, r, &c, source, speed, true);
+    runtime_demo_compile_finish(&compile_ui, &dashboard, r, false);
     runtime_demo_dashboard_end(&dashboard);
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGTERM, &old_term, NULL);
@@ -1364,6 +1592,7 @@ static int hub75_runtime_demo(int argc, char **argv) {
                    (after.consumed > before.consumed ? after.consumed - before.consumed : 1));
     }
 done:
+    runtime_demo_compile_finish(&compile_ui, &dashboard, r, false);
     runtime_demo_dashboard_end(&dashboard);
     if (s)
         fprintf(stderr, "runtime: %s (status %d)\n", e.message, s);
